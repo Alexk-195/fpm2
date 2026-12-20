@@ -6,6 +6,10 @@ files (format versions 3 to 5), searches them, and can add new sources (scan a d
 the catalog). Files it writes stay loadable by the original program. No third-party dependencies;
 C++17, POSIX terminals and the Windows console (VT mode).
 
+Search speed on a catalog of 4.4 million entries (see [Performance](#performance)): typical
+selective searches take 2-4 ms, searches that match hundreds of thousands of names 10-30 ms, and
+a pattern that matches every entry about 55 ms.
+
 ## Build
 
     ./build.sh          # builds build/fpm2
@@ -68,3 +72,31 @@ number, `a` add a source, `P` show/edit the index patterns, `c` cycle the charac
 ## License
 
 MIT - see [LICENSE](LICENSE).
+
+## Performance
+
+Measured on a 4,431,213-entry database (296 MB file, mostly UTF-8 names), 12 hardware threads, file
+in the page cache. Times are the search itself, median of 15 runs in one process (single-thread
+column: median of 7). They do not include loading the file (about 1.0 s, peak memory about 950 MB)
+or printing the results.
+
+| Pattern | Hits | Records compared by name (prehits) | 12 threads | 1 thread |
+|---|---:|---:|---:|---:|
+| `xyzzy` (with contains) | 0 | 8,165 | 1.3 ms | 2.9 ms |
+| `*.mp3` | 12,279 | 13,114 | 1.6 ms | 3.1 ms |
+| `readme` | 2,573 | 75,388 | 1.7 ms | 4.9 ms |
+| `fpm.cpp` | 4 | 183,377 | 2.0 ms | 6.6 ms |
+| `*passwd*` | 592 | 109,480 | 2.5 ms | 10.7 ms |
+| `*fpm.cpp*` | 4 | 183,377 | 3.5 ms | 17 ms |
+| `fpm` (with contains) | 1,629 | 285,337 | 4.2 ms | 22 ms |
+| `a?c` | 131 | 1,492,197 | 10.8 ms | 43 ms |
+| `*.cpp` | 55,463 | 1,097,091 | 13.5 ms | 105 ms |
+| `*a?c*` | 137,248 | 1,492,197 | 22 ms | 163 ms |
+| `*e*e*e*` | 779,646 | 2,939,582 | 28 ms | 191 ms |
+| `*e*` | 2,939,582 | 2,939,582 | 31 ms | 53 ms |
+| `*` (every entry) | 4,431,213 | 4,431,213 | 54 ms | 216 ms |
+
+So "under 10 ms" is true for selective searches (the index filter rules out most entries before
+any name is compared) but not for broad ones: how long a search takes depends mostly on how many
+entries the index cannot exclude. Search while typing in the text UI stops after 100 ms and shows
+the hits found so far.
