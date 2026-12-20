@@ -53,6 +53,16 @@ void waitForScan(fpm::Model& m) {
     }
 }
 
+// Lets the background live search finish and hands its result to the model.
+void waitForLive(fpm::Model& m) {
+    for (int i = 0; i < 4000; ++i) {
+        m.poll();
+        if (!m.liveActive()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    m.poll();
+}
+
 struct Fixture {
     fpm::Database db;
     fpm::Model m;
@@ -66,7 +76,7 @@ struct Fixture {
         m.dbPath = dbFile.empty() ? tempPath("tui_add.fpm") : dbFile;
         m.openFolder(fpm::kNoEntry);
         m.pageRows = 5;
-        m.plainIsSubstring = true;  // most tests type bare words
+        m.contains = true;  // most tests type bare words
     }
     void keys(const std::string& s) { for (char c : s) m.handleKey(ch(c)); }
     void press(KeyType t) { m.handleKey(Key{t, 0}); }
@@ -377,7 +387,7 @@ TEST(model_patterns_view_edit_and_save) {
 
 TEST(model_plain_words_match_whole_name_like_the_original) {
     Fixture f;
-    f.m.plainIsSubstring = false;
+    f.m.contains = false;
     f.keys("/mp3");
     f.press(KeyType::Enter);
     CHECK(f.m.rows.empty());            // no file is named exactly "mp3"
@@ -391,7 +401,7 @@ TEST(model_plain_words_match_whole_name_like_the_original) {
     CHECK(f.m.rows == (std::vector<uint32_t>{2, 3, 6}));
     f.press(KeyType::Escape);
     f.keys("w");                        // toggle: bare words match anywhere
-    CHECK(f.m.plainIsSubstring && f.m.status.find("anywhere") != std::string::npos);
+    CHECK(f.m.contains && f.m.status.find("Contains") == 0);
     f.keys("/mp3");
     f.press(KeyType::Enter);
     CHECK(f.m.rows == (std::vector<uint32_t>{2, 3, 6}));
@@ -439,4 +449,118 @@ TEST(render_option_line_shows_the_switches) {
     CHECK(opt().find("[ ] full path (p)") != std::string::npos && opt().find("[x] children (i)") != std::string::npos);
     f.keys("P");
     CHECK(plain(fpm::renderFrame(f.m, 100, 12)[9]).find("full path") == std::string::npos);  // not shown for patterns
+}
+
+TEST(live_search_follows_the_typed_text) {
+    Fixture f;
+    f.keys("/");
+    CHECK(f.m.prompt == fpm::Model::Prompt::Search && f.m.rows == (std::vector<uint32_t>{0, 5}));  // nothing typed: list unchanged
+    using V = std::vector<uint32_t>;
+    f.keys("m");
+    CHECK(f.m.liveActive());  // the request is pending until the next poll
+    waitForLive(f.m);
+    CHECK(f.m.mode == fpm::Model::Mode::Results && f.m.rows == (V{1, 2, 3, 4, 6}));  // names containing "m"
+    f.keys("p");
+    waitForLive(f.m);
+    CHECK(f.m.rows == (V{2, 3, 6}));
+    f.keys("3");
+    waitForLive(f.m);
+    CHECK(f.m.rows == (V{2, 3, 6}) && f.m.prompt == fpm::Model::Prompt::Search);
+    f.press(KeyType::Backspace);
+    waitForLive(f.m);
+    CHECK(f.m.input == "mp" && f.m.rows == (V{2, 3, 6}));
+    auto lines = fpm::renderFrame(f.m, 100, 12);
+    CHECK(plain(lines[1]).find("live: 3 hits") != std::string::npos);
+    CHECK(plain(lines[2]).find("CD1/Music/Song.MP3") != std::string::npos);  // results are listed behind the prompt
+    f.press(KeyType::Enter);                                                 // the full search keeps the results
+    CHECK(f.m.prompt == fpm::Model::Prompt::None && f.m.mode == fpm::Model::Mode::Results && f.m.rows == (V{2, 3, 6}));
+    CHECK(!f.m.liveActive());
+}
+
+TEST(live_search_escape_and_empty_prompt_restore_the_previous_list) {
+    Fixture f;
+    f.m.openFolder(0);          // rows {1 Music, 4 readme.txt}
+    f.press(KeyType::Down);     // cursor on readme.txt
+    f.keys("/m");
+    waitForLive(f.m);
+    CHECK(f.m.mode == fpm::Model::Mode::Results);
+    f.press(KeyType::Escape);
+    CHECK(f.m.prompt == fpm::Model::Prompt::None && f.m.mode == fpm::Model::Mode::Browse && f.m.folder == 0);
+    CHECK(f.m.rows == (std::vector<uint32_t>{1, 4}) && f.m.selected() == 4);
+    CHECK(!f.m.liveActive());
+
+    f.keys("/mp");
+    waitForLive(f.m);
+    f.press(KeyType::Backspace);
+    f.press(KeyType::Backspace);  // empty again: back to the folder listing, prompt stays open
+    CHECK(f.m.prompt == fpm::Model::Prompt::Search && f.m.input.empty());
+    CHECK(f.m.mode == fpm::Model::Mode::Browse && f.m.rows == (std::vector<uint32_t>{1, 4}));
+    f.keys("s");              // typing again works after that
+    waitForLive(f.m);
+    CHECK(f.m.mode == fpm::Model::Mode::Results);
+    f.press(KeyType::Escape);
+    CHECK(f.m.mode == fpm::Model::Mode::Browse && f.m.rows == (std::vector<uint32_t>{1, 4}));
+}
+
+TEST(live_search_results_can_be_browsed_while_typing) {
+    Fixture f;
+    f.keys("/m");
+    waitForLive(f.m);
+    CHECK(f.m.selected() == 1);
+    f.press(KeyType::Down);
+    f.press(KeyType::Down);
+    CHECK(f.m.selected() == 3);
+    f.keys("p");  // narrower result list: the cursor stays on the same record
+    waitForLive(f.m);
+    CHECK(f.m.rows == (std::vector<uint32_t>{2, 3, 6}) && f.m.selected() == 3);
+    f.press(KeyType::End);
+    CHECK(f.m.selected() == 6);
+    f.press(KeyType::Home);
+    CHECK(f.m.selected() == 2);
+}
+
+TEST(live_search_uses_the_contains_option) {
+    Fixture f;
+    f.m.contains = false;
+    f.keys("/mp3");
+    waitForLive(f.m);
+    CHECK(f.m.rows.empty());  // no file is named exactly "mp3"
+    f.press(KeyType::Escape);
+    f.keys("/*mp3");
+    waitForLive(f.m);
+    CHECK(f.m.rows == (std::vector<uint32_t>{2, 3, 6}));  // old style: the pattern as typed
+    f.press(KeyType::Escape);
+    f.m.contains = true;
+    f.keys("/mp3");
+    waitForLive(f.m);
+    CHECK(f.m.rows == (std::vector<uint32_t>{2, 3, 6}));  // stars added in front and back
+    f.press(KeyType::Escape);
+    f.keys("/s?ng");
+    waitForLive(f.m);
+    CHECK(f.m.rows == (std::vector<uint32_t>{2, 6}));     // *s?ng*
+}
+
+TEST(live_search_stops_at_its_time_budget_and_enter_finishes_the_job) {
+    Fixture f;
+    f.m.liveBudgetMs = 1e-6;  // over budget before the first block
+    f.keys("/mp3");
+    waitForLive(f.m);
+    auto lines = fpm::renderFrame(f.m, 120, 12);
+    CHECK(plain(lines[1]).find("stopped after") != std::string::npos && plain(lines[1]).find("Enter = full search") != std::string::npos);
+    f.press(KeyType::Enter);  // the complete search has no budget
+    CHECK(f.m.rows == (std::vector<uint32_t>{2, 3, 6}));
+    auto done = fpm::renderFrame(f.m, 100, 12);
+    CHECK(plain(done[1]).find("3 hits") != std::string::npos && plain(done[1]).find("stopped") == std::string::npos);
+}
+
+TEST(live_search_caps_the_number_of_hits_shown) {
+    Fixture f;
+    f.m.liveCap = 2;
+    f.keys("/mp3");
+    waitForLive(f.m);
+    CHECK(f.m.rows == (std::vector<uint32_t>{2, 3}));
+    auto lines = fpm::renderFrame(f.m, 100, 12);
+    CHECK(plain(lines[1]).find("first 2 hits") != std::string::npos);
+    f.press(KeyType::Enter);
+    CHECK(f.m.rows == (std::vector<uint32_t>{2, 3, 6}));  // Enter shows everything
 }

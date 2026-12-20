@@ -503,14 +503,16 @@ uint64_t Database::subtreeBytes(uint32_t i) const {
 }
 
 SearchResult Database::search(const SearchOptions& opt) const {
-    auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = std::chrono::steady_clock::now();
     SearchResult res;
     std::string pat = foldCase(opt.pattern);
-    const bool plain = pat.find_first_of("*?") == std::string::npos;
-    if (plain && opt.plainIsSubstring) pat = "*" + pat + "*";
-    // Plain "*text*" needs no wildcard machinery: a substring search is much faster; a pattern
-    // with no wildcards at all is an exact (folded) name comparison.
-    const bool exact = plain && !opt.plainIsSubstring;
+    if (opt.contains) {
+        if (pat.empty() || pat.front() != '*') pat.insert(pat.begin(), '*');
+        if (pat.back() != '*') pat.push_back('*');
+    }
+    // A pattern with no wildcard at all is an exact (folded) name comparison, and plain
+    // "*text*" needs no wildcard machinery: a substring search is much faster.
+    const bool exact = pat.find_first_of("*?") == std::string::npos;
     const bool literal = !exact && pat.size() > 2 && pat.front() == '*' && pat.find_first_of("*?", 1) == pat.size() - 1;
     const std::string_view lit = literal ? std::string_view(pat).substr(1, pat.size() - 2) : std::string_view();
 
@@ -539,42 +541,65 @@ SearchResult Database::search(const SearchOptions& opt) const {
 
     // Phase 1 (parallel): prefilter on the flat bit array, then compare names of the
     // survivors. Deleted records have no bits set and never survive ("*" is always required).
-    // Entries are independent, so the range is cut into contiguous chunks, one per thread.
+    // The range is cut into blocks that the threads take in order; between blocks they check
+    // for cancellation and the time budget. Because blocks are handed out in catalog order,
+    // the completed blocks always form a prefix, which is what an interrupted search reports.
+    constexpr size_t kBlock = 16384;
     const size_t span = end - begin;
+    const size_t nblocks = (span + kBlock - 1) / kBlock;
+    const bool timed = opt.timeBudgetMs > 0;
+    const auto deadline = t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                   std::chrono::duration<double, std::milli>(opt.timeBudgetMs));
     std::vector<uint8_t> match(span, 0);
-    std::vector<size_t> prehits(1, 0);
-    auto scan = [&](size_t from, size_t to, size_t& pre) {
+    std::vector<uint8_t> done(nblocks, 0);
+    std::vector<size_t> blockPrehits(nblocks, 0);
+    std::atomic<size_t> nextBlock{0};
+    std::atomic<bool> stop{false};
+    auto worker = [&] {
         const uint64_t* bits = bits_.data() + begin;
-        for (size_t k = from; k < to; ++k) {
-            if ((need & ~bits[k]) != 0) continue;
-            ++pre;
-            const std::string& name = nodes_[begin + k].folded;
-            match[k] = exact ? name == pat : literal ? name.find(lit) != std::string::npos : wildcardMatch(pat, name);
+        for (;;) {
+            const size_t b = nextBlock.fetch_add(1);
+            if (b >= nblocks || stop.load(std::memory_order_relaxed)) return;
+            if ((opt.cancel && opt.cancel->load(std::memory_order_relaxed)) || (timed && std::chrono::steady_clock::now() >= deadline)) {
+                stop = true;
+                return;
+            }
+            const size_t from = b * kBlock, to = std::min(span, from + kBlock);
+            size_t pre = 0;
+            for (size_t k = from; k < to; ++k) {
+                if ((need & ~bits[k]) != 0) continue;
+                ++pre;
+                const std::string& name = nodes_[begin + k].folded;
+                match[k] = exact ? name == pat : literal ? name.find(lit) != std::string::npos : wildcardMatch(pat, name);
+            }
+            blockPrehits[b] = pre;
+            done[b] = 1;
         }
     };
-    unsigned want = opt.threads ? opt.threads : std::max(1u, std::thread::hardware_concurrency());
-    unsigned n = static_cast<unsigned>(std::min<size_t>(want, std::max<size_t>(1, span / std::max<size_t>(1, opt.minPerThread))));
+    const unsigned want = opt.threads ? opt.threads : std::max(1u, std::thread::hardware_concurrency());
+    const unsigned n = static_cast<unsigned>(std::min<size_t>(want, std::max<size_t>(1, span / std::max<size_t>(1, opt.minPerThread))));
     if (n <= 1) {
-        scan(0, span, prehits[0]);
+        worker();
     } else {
-        prehits.assign(n, 0);
         std::vector<std::thread> pool;
-        size_t chunk = (span + n - 1) / n;
-        for (unsigned t = 1; t < n; ++t) {
-            size_t from = std::min(span, t * chunk), to = std::min(span, from + chunk);
-            pool.emplace_back(scan, from, to, std::ref(prehits[t]));
-        }
-        scan(0, std::min(span, chunk), prehits[0]);
+        for (unsigned t = 1; t < n; ++t) pool.emplace_back(worker);
+        worker();
         for (std::thread& th : pool) th.join();
     }
     res.threadsUsed = std::max(1u, n);
-    for (size_t p : prehits) res.prehits += p;
+    size_t doneBlocks = 0;
+    while (doneBlocks < nblocks && done[doneBlocks]) ++doneBlocks;
+    for (size_t b = 0; b < doneBlocks; ++b) res.prehits += blockPrehits[b];
+    res.complete = doneBlocks == nblocks;
+    res.total = span;
+    res.scanned = std::min(span, doneBlocks * kBlock);
 
     // Phase 2 (sequential): jump from hit to hit in catalog order and apply "include children".
     size_t k = 0;
     uint32_t coveredEnd = 0;  // entries below this were already listed as children of a hit
-    while (k < span && (opt.maxResults == 0 || res.hits.size() < opt.maxResults)) {
-        const void* next = std::memchr(match.data() + k, 1, span - k);
+    while (k < res.scanned) {
+        if (opt.maxResults && res.hits.size() >= opt.maxResults) { res.truncated = true; break; }
+        const void* next = std::memchr(match.data() + k, 1, res.scanned - k);
         if (!next) break;
         k = static_cast<size_t>(static_cast<const uint8_t*>(next) - match.data());
         const uint32_t i = begin + static_cast<uint32_t>(k++);
@@ -587,7 +612,7 @@ SearchResult Database::search(const SearchOptions& opt) const {
             coveredEnd = nd.subtreeEnd;
         }
     }
-    if (opt.maxResults && res.hits.size() > opt.maxResults) res.hits.resize(opt.maxResults);
+    if (opt.maxResults && res.hits.size() > opt.maxResults) { res.hits.resize(opt.maxResults); res.truncated = true; }
     res.millis = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return res;
 }

@@ -43,8 +43,8 @@ void usage() {
         "  pattern N TEXT         change pattern N (0-62), rebuild the index and save\n"
         "  reindex                recompute all index bits from the patterns and save\n"
         "\n"
-        "find options:  --in N (only below record N)  --contains (a word without * or ? matches\n"
-        "               anywhere)  --names (print names without the path)  --children (list contents of matching\n"
+        "find options:  --in N (only below record N)  --contains (add * at the front and back\n"
+        "               where missing)  --names (print names without the path)  --children (list contents of matching\n"
         "               folders)  --count (print only the number of hits)  --threads T\n"
         "add options:   --label L (medium name, default: folder name)  --skip-hidden\n"
         "global:        --charset auto|1251|1252|latin1|utf8   code page of stored names.\n"
@@ -184,7 +184,7 @@ int main(int argc, char** argv) {
             fpm::SearchOptions o;
             o.pattern = a.pos[2];
             o.includeChildren = a.children;
-            o.plainIsSubstring = a.contains;
+            o.contains = a.contains;
             o.threads = a.threads;
             if (!a.in.empty()) o.scope = parseRecord(a.in, db);
             fpm::SearchResult r = db.search(o);

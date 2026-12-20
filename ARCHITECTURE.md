@@ -111,12 +111,15 @@ must also match any record that matches the filter, so a record missing one of t
 skipped without comparing names ("prehits" are the survivors). The implication only holds for
 patterns without `?`, so only those are used; only pure-ASCII ones, so records whose accented
 letters the original did not upper-case are never wrongly pruned. Phase 1 runs the prefilter and
-then the name compare (`find` for a plain `*text*`, the wildcard matcher otherwise) in parallel,
-one contiguous chunk per `std::thread`, writing one flag per entry. Phase 2 walks only the set
+then the name compare (`find` for a plain `*text*`, the wildcard matcher otherwise) in parallel.
+The range is cut into 16k-entry blocks that the threads take in catalog order and that write one
+flag per entry; between blocks they check a cancel flag and an optional time budget, and since blocks
+are taken in order the finished ones always form a prefix, which is what an interrupted search
+reports (`complete`, `scanned`). Phase 2 walks only the set
 flags in catalog order and applies "include children". Results are identical for any thread
 count and with or without the prefilter. Like the original, a pattern must match the whole name: a bare word is an exact
-(case-insensitive) comparison and `*word*` is needed for "contains"; `plainIsSubstring`
-(`--contains`, `w` in the UI) wraps bare words in `*` as a convenience.
+(case-insensitive) comparison and `*word*` is needed for "contains"; `contains`
+(`--contains`, `w` in the UI) adds a `*` at the front and at the back where one is missing.
 On a 4.4 million record catalog, `find fpm.cpp` takes about 6 ms on 12 threads (17 ms on one),
 with 183k prehits; a plain scan of all names took 54 ms (12 threads) / 200 ms (one).
 
@@ -127,6 +130,17 @@ files) and replaces the target atomically via a temp file and rename. Pattern bi
 entries are computed with the database's own 64 patterns (kept from the loaded file) over the
 upper-cased raw bytes, matching what the old program would have written; a test compares them
 with a file produced by the original program.
+
+**Search while typing.** `LiveSearch` is one worker thread running `Database::search` for the
+newest request: `submit` cancels the running search (cooperatively, between blocks) and replaces any
+queued one, and results of outdated generations are dropped, so a late result can never appear. The
+model sends a request for the prompt text after a debounce (30 ms on databases over 200k records,
+immediately otherwise), with the cap `liveCap` (10,000 hits) and a 100 ms budget; if the budget runs
+out the list shows the hits of the searched prefix and says so, and Enter runs the complete,
+synchronous search. While the prompt is open the list behind it shows the live results (the cursor
+stays on the same record, Up/Down browse), and Esc or an empty prompt restores the saved view. The
+search only reads the database; every operation that changes it (charset switch, pattern edit, adding
+a source) calls `cancelAndWait()` first.
 
 **Adding sources is a two-thread pipeline.** `ScanJob` runs a walker thread that reads directories
 and file sizes (sorted by name, symlinks recorded as plain files) and emits depth-first events

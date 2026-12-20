@@ -1,6 +1,7 @@
 // @file_purpose Declares the Database class that reads, searches, extends and writes legacy FPM catalog files (format v3-v5).
 #pragma once
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -18,12 +19,18 @@ struct SearchOptions {
     // match the whole name: "readme" finds only files named exactly readme, "*readme*" finds
     // names containing it. The match is case-insensitive.
     std::string pattern;
-    bool plainIsSubstring = false;  // convenience: a pattern without wildcards is treated as *pattern*
+    // "Contains" convenience: a '*' is added at the front and at the back where missing, so
+    // "readme", "readme*" and "a?c" mean "*readme*", "*readme*" and "*a?c*".
+    bool contains = false;
     uint32_t scope = kNoEntry;  // restrict to the subtree below this entry (kNoEntry = everything)
     bool includeChildren = false;  // when a directory matches, also list everything below it
     size_t maxResults = 0;      // 0 = unlimited
     unsigned threads = 0;       // 0 = one per hardware thread; 1 = single-threaded
     size_t minPerThread = 262144;  // entries per thread below which another thread is not worth starting
+    // Interactive use: stop early. The result then holds the complete hits of a prefix of the
+    // catalog (SearchResult::complete is false, scanned says how far it got).
+    const std::atomic<bool>* cancel = nullptr;  // set to true from any thread to abort
+    double timeBudgetMs = 0;                    // stop after this many milliseconds (0 = unlimited)
 };
 
 struct SearchResult {
@@ -31,6 +38,10 @@ struct SearchResult {
     double millis = 0;
     unsigned threadsUsed = 1;
     size_t prehits = 0;  // records that passed the index prefilter and were compared by name
+    bool complete = true;    // false: stopped by cancel/time budget before the whole range was searched
+    bool truncated = false;  // more hits existed than maxResults
+    size_t scanned = 0;      // entries of the range that were searched (a prefix of it)
+    size_t total = 0;        // size of the range
 };
 
 // Wildcard match used by the search; both strings must already be case-folded UTF-8.

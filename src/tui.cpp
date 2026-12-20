@@ -93,7 +93,7 @@ void Model::runSearch(const std::string& pattern) {
     SearchOptions o;
     o.pattern = pattern;
     o.includeChildren = includeChildren;
-    o.plainIsSubstring = plainIsSubstring;
+    o.contains = contains;
     o.scope = scopeRecord;
     SearchResult r = db->search(o);
     query = pattern;
@@ -124,6 +124,7 @@ void Model::openPatterns() {
 }
 
 void Model::editPattern(const std::string& text) {
+    stopLive();
     try {
         db->setPattern(editIndex, text);
         db->save(dbPath);
@@ -163,6 +164,7 @@ void Model::gotoRecord(uint32_t nr) {
 }
 
 void Model::cycleCharset() {
+    stopLive();
     charsetChoice = (charsetChoice + 1) % (sizeof kCharsetCycle / sizeof *kCharsetCycle);
     const Charset cs = kCharsetCycle[charsetChoice];
     db->setCharset(cs);
@@ -180,6 +182,7 @@ void Model::move(long delta) {
 
 void Model::addSource(const std::string& dir, const std::string& label) {
     if (dbPath.empty()) { status = "No database file to save to"; return; }
+    stopLive();
     ScanOptions so;
     so.label = label;
     so.saveTo = dbPath;
@@ -200,8 +203,15 @@ void Model::cancelScan() {
     }
 }
 
-void Model::poll() {
-    if (!job) return;
+bool Model::poll() {
+    if (job) {
+        pollScan();
+        return true;
+    }
+    return pollLive();
+}
+
+void Model::pollScan() {
     scanProgress = job->progress();
     if (!job->finished()) return;
     uint32_t first = job->firstEntry();
@@ -227,9 +237,103 @@ void Model::poll() {
     }
 }
 
+void Model::saveView() {
+    saved.mode = mode;
+    saved.folder = folder;
+    saved.rows = rows;
+    saved.cursor = cursor;
+    saved.top = top;
+    saved.query = query;
+    saved.lastHits = lastHits;
+    saved.lastPrehits = lastPrehits;
+    saved.lastSearchMs = lastSearchMs;
+}
+
+void Model::restoreView() {
+    mode = saved.mode;
+    folder = saved.folder;
+    rows = saved.rows;  // a copy: the prompt may stay open and need the baseline again
+    cursor = saved.cursor;
+    top = saved.top;
+    query = saved.query;
+    lastHits = saved.lastHits;
+    lastPrehits = saved.lastPrehits;
+    lastSearchMs = saved.lastSearchMs;
+    liveShown = false;
+    scrollIntoView();
+}
+
+// Ends live searching: nothing may still read the database afterwards.
+void Model::stopLive() {
+    liveDirty = false;
+    if (live) live->cancelAndWait();
+}
+
+void Model::onSearchInputChanged() {
+    if (input.empty()) {
+        stopLive();
+        if (liveShown) restoreView();
+        return;
+    }
+    liveDirty = true;
+    liveEdited = std::chrono::steady_clock::now();
+}
+
+bool Model::pollLive() {
+    if (prompt != Prompt::Search) return false;
+    bool changed = false;
+    if (liveDirty) {
+        const auto debounce = std::chrono::milliseconds(db->size() > 200000 ? 30 : 0);
+        if (std::chrono::steady_clock::now() - liveEdited >= debounce) {
+            liveDirty = false;
+            if (!live) live = std::make_unique<LiveSearch>(*db);
+            SearchOptions o;
+            o.pattern = input;
+            o.contains = contains;
+            o.includeChildren = includeChildren;
+            o.scope = scopeRecord;
+            o.maxResults = liveCap;
+            o.timeBudgetMs = liveBudgetMs;
+            liveGen = live->submit(o);
+        }
+    }
+    LiveSearch::Update u;
+    if (live && live->take(u) && u.generation == liveGen) {
+        const uint32_t selectedId = selected();
+        SearchResult& r = u.result;
+        if (!liveShown) liveShown = true;
+        rows = std::move(r.hits);
+        mode = Mode::Results;
+        query = input;
+        lastHits = rows.size();
+        lastPrehits = r.prehits;
+        lastSearchMs = r.millis;
+        auto it = std::lower_bound(rows.begin(), rows.end(), selectedId);  // keep the cursor on the same record
+        cursor = selectedId != kNoEntry && it != rows.end() && *it == selectedId ? static_cast<size_t>(it - rows.begin()) : std::min(cursor, rows.empty() ? 0 : rows.size() - 1);
+        char buf[200];
+        if (!r.complete) {
+            std::snprintf(buf, sizeof buf, "live: %zu hits so far, stopped after %.0f ms (%.0f%% searched) - Enter = full search",
+                          rows.size(), liveBudgetMs, r.total ? 100.0 * static_cast<double>(r.scanned) / static_cast<double>(r.total) : 100.0);
+        } else if (r.truncated) {
+            std::snprintf(buf, sizeof buf, "live: first %zu hits - Enter = all hits", rows.size());
+        } else {
+            std::snprintf(buf, sizeof buf, "live: %zu hits in %.1f ms, prehits: %zu", rows.size(), r.millis, r.prehits);
+        }
+        liveLine = buf;
+        scrollIntoView();
+        changed = true;
+    }
+    return changed;
+}
+
 void Model::submitPrompt() {
     std::string text = input;
     Prompt p = prompt;
+    if (p == Prompt::Search) {  // the complete search replaces the preview
+        stopLive();
+        liveShown = false;
+        saved.rows.clear();
+    }
     prompt = Prompt::None;
     input.clear();
     switch (p) {
@@ -262,15 +366,32 @@ void Model::submitPrompt() {
 }
 
 void Model::handlePromptKey(const Key& k) {
+    const bool searching = prompt == Prompt::Search;
+    auto cancelPrompt = [&] {
+        if (searching) {
+            stopLive();
+            if (liveShown) restoreView();
+            saved.rows.clear();
+        }
+        prompt = Prompt::None;
+        input.clear();
+    };
     switch (k.type) {
         case KeyType::Enter: submitPrompt(); break;
-        case KeyType::Escape: prompt = Prompt::None; input.clear(); break;
-        case KeyType::Backspace: popCodepoint(input); break;
+        case KeyType::Escape: cancelPrompt(); break;
+        case KeyType::Backspace: popCodepoint(input); if (searching) onSearchInputChanged(); break;
         case KeyType::Char:
-            if (k.cp == 21) input.clear();  // Ctrl-U
-            else if (k.cp == 3) { prompt = Prompt::None; input.clear(); }
-            else if (k.cp >= 32) appendUtf8(input, k.cp);
+            if (k.cp == 21) { input.clear(); if (searching) onSearchInputChanged(); }  // Ctrl-U
+            else if (k.cp == 3) cancelPrompt();
+            else if (k.cp >= 32) { appendUtf8(input, k.cp); if (searching) onSearchInputChanged(); }
             break;
+        // The live results can be browsed while typing.
+        case KeyType::Up: if (searching) move(-1); break;
+        case KeyType::Down: if (searching) move(1); break;
+        case KeyType::PageUp: if (searching) move(-std::max(1, pageRows - 1)); break;
+        case KeyType::PageDown: if (searching) move(std::max(1, pageRows - 1)); break;
+        case KeyType::Home: if (searching) move(-static_cast<long>(rows.size())); break;
+        case KeyType::End: if (searching) move(static_cast<long>(rows.size())); break;
         default: break;
     }
 }
@@ -305,7 +426,7 @@ void Model::handleKey(const Key& k) {
             }
             if (mode == Mode::Patterns) break;  // the keys below only make sense for the entry list
             switch (k.cp) {
-                case '/': prompt = Prompt::Search; input.clear(); break;
+                case '/': prompt = Prompt::Search; input.clear(); saveView(); liveShown = false; break;
                 case 'g': prompt = Prompt::Goto; input.clear(); break;
                 case 'a': prompt = Prompt::AddDir; input.clear(); break;
                 case 'c': cycleCharset(); break;
@@ -316,7 +437,7 @@ void Model::handleKey(const Key& k) {
                     break;
                 case 'n': prompt = Prompt::SearchIn; input = scopeRecord == kNoEntry ? "" : std::to_string(db->number(scopeRecord)); break;
                 case 'i': includeChildren = !includeChildren; status = includeChildren ? "Matching folders list their contents" : "Only matching entries are listed"; break;
-                case 'w': plainIsSubstring = !plainIsSubstring; status = plainIsSubstring ? "A word without * or ? now matches anywhere in the name" : "A word without * or ? must match the whole name (like the original program)"; break;
+                case 'w': contains = !contains; status = contains ? "Contains: * is added at the front and back of the search text where missing" : "Search text is used exactly as typed (whole name must match, like the original program)"; break;
                 case 'p': showFullPath = !showFullPath; break;
                 case 'j': move(1); break;
                 case 'k': move(-1); break;
@@ -343,9 +464,10 @@ std::vector<std::string> helpLines() {
         "    Up/Down  PgUp/PgDn  Home/End   move        Enter/Right  open folder",
         "    Left/Backspace  parent folder              Esc  leave search results",
         "  Search",
-        "    /   search, case-insensitive: * any run, ? one char, the WHOLE name must match",
+        "    /   search as you type (results appear behind the prompt, Up/Down browse them,",
+        "        Enter = complete search, Esc = back). * any run, ? one char, the WHOLE name must match",
         "        (like the original: use *mp3* to find names containing mp3)",
-        "    w   toggle: a word without * or ? matches anywhere (as if written *word*)",
+        "    w   toggle contains: a * is added at the front and back where missing (a?c -> *a?c*)",
         "    f   toggle: search only below the folder being shown",
         "    n   search only below record number N (0 = everything); shown on the options line",
         "    i   toggle: a matching folder also lists its contents",
@@ -404,7 +526,9 @@ std::vector<std::string> renderFrame(Model& m, int width, int height) {
     out.push_back(std::string(kInverse) + fit(head, W) + kReset);
 
     std::string loc;
-    if (m.mode == Model::Mode::Results) {
+    if (m.mode == Model::Mode::Results && m.liveShown && m.prompt == Model::Prompt::Search) {
+        loc = "Search \"" + m.input + "\": " + m.liveLine;
+    } else if (m.mode == Model::Mode::Results) {
         char ms[32];
         std::snprintf(ms, sizeof ms, "%.1f", m.lastSearchMs);
         loc = "Search \"" + m.query + "\": " + std::to_string(m.lastHits) + " hits in " + ms + " ms, prehits: " + std::to_string(m.lastPrehits) + "  Esc = back";
@@ -452,7 +576,7 @@ std::vector<std::string> renderFrame(Model& m, int width, int height) {
     auto box = [](bool on, const char* label, const char* key) { return std::string(on ? "[x] " : "[ ] ") + label + " (" + key + ")  "; };
     std::string opts = " ";
     if (m.mode != Model::Mode::Patterns) {
-        opts += box(m.showFullPath, "full path", "p") + box(m.includeChildren, "children", "i") + box(m.plainIsSubstring, "contains", "w");
+        opts += box(m.showFullPath, "full path", "p") + box(m.includeChildren, "children", "i") + box(m.contains, "contains", "w");
         opts += "search in: " + (m.scopeRecord == kNoEntry ? std::string("all") : "[" + std::to_string(db.number(m.scopeRecord)) + "] " + db.name(m.scopeRecord)) + " (n/f)";
     }
     out.push_back(std::string(kDimStyle) + fit(opts, W) + kReset);
@@ -470,7 +594,7 @@ std::vector<std::string> renderFrame(Model& m, int width, int height) {
 
     std::string foot;
     switch (m.prompt) {
-        case Model::Prompt::Search: foot = "Search: " + m.input + "_"; break;
+        case Model::Prompt::Search: foot = "Search: " + m.input + "_" + (m.liveActive() ? "   ..." : ""); break;
         case Model::Prompt::Goto: foot = "Go to record #: " + m.input + "_"; break;
         case Model::Prompt::AddDir: foot = "Add source - directory to scan: " + m.input + "_"; break;
         case Model::Prompt::AddLabel: foot = "Medium label (empty = folder name): " + m.input + "_"; break;
@@ -507,7 +631,7 @@ void runTui(Database& db, const std::string& dbPath) {
     while (!m.quit) {
         // Waiting for a key doubles as the refresh timer: a running scan is redrawn about
         // every 200 ms, independent of how fast the scan itself goes.
-        Key k = term.readKey(200);
+        Key k = term.readKey(m.liveActive() ? 25 : 200);
         int rows, cols;
         term.size(rows, cols);
         bool resized = rows != lastRows || cols != lastCols;
@@ -515,8 +639,8 @@ void runTui(Database& db, const std::string& dbPath) {
         lastCols = cols;
         bool wasScanning = m.scanning();
         if (k.type != KeyType::None) m.handleKey(k);
-        m.poll();
-        if (k.type == KeyType::None && !resized && !wasScanning) continue;
+        bool changed = m.poll();
+        if (k.type == KeyType::None && !resized && !wasScanning && !changed) continue;
         draw();
     }
 }

@@ -5,7 +5,10 @@
 #include <string>
 #include <vector>
 
+#include <chrono>
+
 #include "fpm_db.h"
+#include "live_search.h"
 #include "scan.h"
 #include "term.h"
 
@@ -25,7 +28,7 @@ struct Model {
     bool showFullPath = true;    // in search results
     uint32_t scopeRecord = kNoEntry;  // "Search in [xxx]": only below this record (kNoEntry = everything)
     bool includeChildren = false;
-    bool plainIsSubstring = false;  // like the original, "word" means the exact name; toggle with w
+    bool contains = false;  // like the original, "word" means the exact name; toggle with w
     bool helpVisible = false;
     size_t charsetChoice = 0;    // position in the charset cycle (0 = auto-detect)
     bool quit = false;
@@ -61,11 +64,42 @@ struct Model {
     ScanProgress scanProgress;
     std::string scanLabel;       // what is being added, for the progress screen
     bool scanning() const { return job != nullptr; }
-    void poll();                 // call regularly: refreshes progress, finishes a completed scan
+    bool poll();                 // call regularly: scan progress, live search; true if the screen changed
     void cancelScan();
+
+    // Search while typing. The text in the search prompt is searched on a background thread
+    // (after a short debounce on big databases); the list behind the prompt shows the result.
+    // A live search stops after liveBudgetMs and then shows what it has so far; Enter runs the
+    // complete search. Esc or an empty prompt brings back the list that was shown before.
+    double liveBudgetMs = 100;
+    size_t liveCap = 10000;      // hits shown by a live search; Enter shows all
+    bool liveActive() const { return liveDirty || (live && live->busy()); }
     uint32_t selected() const { return cursor < rows.size() ? rows[cursor] : kNoEntry; }
 
 private:
+    struct SavedView {
+        Mode mode = Mode::Browse;
+        uint32_t folder = kNoEntry;
+        std::vector<uint32_t> rows;
+        size_t cursor = 0, top = 0;
+        std::string query;
+        size_t lastHits = 0, lastPrehits = 0;
+        double lastSearchMs = 0;
+    };
+    std::unique_ptr<LiveSearch> live;
+    SavedView saved;
+    uint64_t liveGen = 0;
+    bool liveDirty = false;      // the prompt text changed and no request was sent yet (debounce)
+    bool liveShown = false;      // the list shows live results of the current prompt text
+    std::string liveLine;
+    std::chrono::steady_clock::time_point liveEdited;
+    friend std::vector<std::string> renderFrame(Model& m, int width, int height);
+    void saveView();
+    void restoreView();
+    void stopLive();
+    void onSearchInputChanged();
+    bool pollLive();
+    void pollScan();
     void handlePromptKey(const Key& k);
     void submitPrompt();
 };

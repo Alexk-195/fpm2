@@ -1,11 +1,14 @@
 // @file_purpose Unit tests for the core library: code pages, file reading/writing, search, scanning and corrupt input.
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <stdexcept>
 
 #include "charset.h"
 #include "check.h"
 #include "mapped_file.h"
 #include "fpm_db.h"
+#include "live_search.h"
 #include "scan.h"
 #include "test_util.h"
 
@@ -100,7 +103,7 @@ TEST(search_semantics) {
     fpm::SearchOptions o;
     o.pattern = "MP3";  // like the original: a word without wildcards must be the whole name
     CHECK(db.search(o).hits.empty());
-    o.plainIsSubstring = true;  // ... unless asked to match anywhere; deleted Old.MP3 is skipped
+    o.contains = true;  // ... unless asked to match anywhere; deleted Old.MP3 is skipped
     CHECK(db.search(o).hits == (std::vector<uint32_t>{2, 6}));
     o.scope = 0;
     CHECK(db.search(o).hits == (std::vector<uint32_t>{2}));
@@ -113,7 +116,7 @@ TEST(search_semantics) {
     CHECK(db.search(o).hits == (std::vector<uint32_t>{4}));
     o = {};
     o.pattern = "mp3";
-    o.plainIsSubstring = true;
+    o.contains = true;
     o.maxResults = 1;
     CHECK(db.search(o).hits == (std::vector<uint32_t>{2}));
     o = {};
@@ -149,7 +152,7 @@ TEST(parallel_search_equals_single_thread) {
         for (bool kids : {false, true}) {
             fpm::SearchOptions o;
             o.pattern = pat;
-            o.plainIsSubstring = true;
+            o.contains = true;
             o.includeChildren = kids;
             o.threads = 1;
             fpm::SearchResult one = db.search(o);
@@ -163,7 +166,7 @@ TEST(parallel_search_equals_single_thread) {
     }
     fpm::SearchOptions o;
     o.pattern = "track";
-    o.plainIsSubstring = true;
+    o.contains = true;
     o.threads = 3;
     CHECK(db.search(o).hits.size() == 300 * 43);  // f = 0,7,...,294 -> 43 per dir
 }
@@ -577,7 +580,7 @@ TEST(index_prefilter_skips_records_but_never_changes_results) {
     for (const Q& q : queries) {
         fpm::SearchOptions o;
         o.pattern = q.pat;
-        o.plainIsSubstring = true;
+        o.contains = std::string(q.pat).find_first_of("*?") == std::string::npos;  // bare words only
         fpm::SearchResult r = db.search(o);
         std::vector<uint32_t> want;
         for (uint32_t h : q.hits) want.push_back(h + 0);
@@ -586,9 +589,9 @@ TEST(index_prefilter_skips_records_but_never_changes_results) {
     }
     fpm::SearchOptions o;
     o.pattern = "fpm.cpp";
-    o.plainIsSubstring = true;
+    o.contains = true;
     CHECK(db.search(o).prehits < db.size() - 1);
-    o.plainIsSubstring = false;  // exact: only the file literally named fpm.cpp (case-insensitive)
+    o.contains = false;  // exact: only the file literally named fpm.cpp (case-insensitive)
     CHECK(db.search(o).hits == (std::vector<uint32_t>{1}));  // the prefilter really skipped records (no 'f','p','m' => out)
 }
 
@@ -717,4 +720,97 @@ TEST(reindex_is_identical_with_any_thread_count) {
     }
     db.setPattern(46, "*.pdf");  // changes only what pattern 46 matches, via the parallel reindex
     CHECK(db.patternHits(46) == db.patternHits(45) && db.patternHits(46) > 1000);
+}
+
+TEST(contains_adds_stars_where_missing) {
+    fpm::Database db;
+    db.load(writeTemp(buildDb(kSample)), fpm::Charset::Cp1252);
+    auto run = [&](const char* pat, bool contains) {
+        fpm::SearchOptions o;
+        o.pattern = pat;
+        o.contains = contains;
+        return db.search(o).hits;
+    };
+    using V = std::vector<uint32_t>;
+    CHECK(run("song", false).empty());
+    CHECK(run("song", true) == (V{2, 6}));       // *song*
+    CHECK(run("song*", true) == (V{2, 6}));      // *song*   (back star already there)
+    CHECK(run("*song", true) == (V{2, 6}));      // *song*
+    CHECK(run("*ong*", true) == (V{2, 6}));      // nothing added
+    CHECK(run("s?ng", true) == (V{2, 6}));       // *s?ng*: wildcards inside are kept
+    CHECK(run("s?ng", false).empty());
+    CHECK(run("*", true).size() == 6);           // stays a match-all (6 live records)
+    CHECK(run("", true).size() == 6);            // an empty pattern becomes "*"
+    CHECK(run("", false).empty());
+}
+
+TEST(search_can_be_cancelled_and_time_limited) {
+    fpm::Database db;
+    db.create(tempPath("cancel.fpm"), fpm::Charset::Cp1252);
+    uint32_t m = db.addEntry("Disc", 0, fpm::kNoEntry);
+    for (int i = 0; i < 100000; ++i) db.addEntry("file" + std::to_string(i) + ".txt", 1, m);
+    fpm::SearchOptions o;
+    o.pattern = "*.txt";
+    o.contains = true;
+    fpm::SearchResult full = db.search(o);
+    CHECK(full.complete && full.scanned == full.total && full.hits.size() == 100000);
+
+    std::atomic<bool> cancel{true};  // cancelled before it starts: nothing searched, nothing reported
+    o.cancel = &cancel;
+    fpm::SearchResult none = db.search(o);
+    CHECK(!none.complete && none.scanned == 0 && none.hits.empty());
+
+    o.cancel = nullptr;
+    o.timeBudgetMs = 1e-6;  // already over budget when the first block is taken
+    fpm::SearchResult cut = db.search(o);
+    CHECK(!cut.complete && cut.scanned < cut.total);
+
+    // Whatever prefix an interrupted search covers, its hits are exactly the hits of that prefix.
+    for (unsigned threads : {1u, 4u}) {
+        o.timeBudgetMs = 0.3;
+        o.threads = threads;
+        o.minPerThread = 1000;
+        fpm::SearchResult part = db.search(o);
+        std::vector<uint32_t> want;
+        for (uint32_t h : full.hits) if (h < part.scanned) want.push_back(h);  // range starts at entry 0
+        CHECK(part.hits == want);
+        CHECK(part.complete == (part.scanned == part.total));
+    }
+
+    o = {};
+    o.pattern = "*.txt";
+    o.maxResults = 10;
+    fpm::SearchResult capped = db.search(o);
+    CHECK(capped.hits.size() == 10 && capped.truncated && capped.complete);
+    CHECK(!db.search(fpm::SearchOptions{"*.txt"}).truncated);
+}
+
+TEST(live_search_worker_keeps_only_the_newest_request) {
+    fpm::Database db;
+    db.create(tempPath("ls.fpm"), fpm::Charset::Cp1252);
+    uint32_t m = db.addEntry("Disc", 0, fpm::kNoEntry);
+    for (int i = 0; i < 200000; ++i) db.addEntry("file" + std::to_string(i) + (i % 2 ? ".mp3" : ".txt"), 1, m);
+    fpm::LiveSearch live(db);
+    auto request = [&](const char* pat) {
+        fpm::SearchOptions o;
+        o.pattern = pat;
+        o.contains = true;
+        return live.submit(o);
+    };
+    request("file1");
+    request("file2");
+    uint64_t last = request(".mp3");
+    for (int i = 0; i < 4000 && live.busy(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    CHECK(!live.busy());
+    fpm::LiveSearch::Update u;
+    CHECK(live.take(u));
+    CHECK(u.generation == last && u.result.hits.size() == 100000 && u.result.complete);  // outdated requests left no trace
+    CHECK(!live.take(u));                                                              // each result is handed out once
+
+    request(".txt");
+    live.cancelAndWait();  // after this returns the worker no longer reads the database
+    CHECK(!live.busy() && !live.take(u));
+    uint64_t again = request("file19");
+    for (int i = 0; i < 4000 && live.busy(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    CHECK(live.take(u) && u.generation == again && u.result.hits.size() == 11111);  // file19, file19x, ... still works
 }
