@@ -40,7 +40,7 @@ void usage() {
         "  reindex                recompute all index bits from the patterns and save\n"
         "\n"
         "find options:  --in N (only below record N)  --contains (a word without * or ? matches\n"
-        "               anywhere)  --children (list contents of matching\n"
+        "               anywhere)  --names (print names without the path)  --children (list contents of matching\n"
         "               folders)  --count (print only the number of hits)  --threads T\n"
         "add options:   --label L (medium name, default: folder name)  --skip-hidden\n"
         "global:        --charset auto|1251|1252|latin1|utf8   code page of stored names.\n"
@@ -71,8 +71,8 @@ uint32_t parseRecord(const std::string& s, const fpm::Database& db) {
     return static_cast<uint32_t>(n - 1);
 }
 
-void printEntry(const fpm::Database& db, uint32_t i) {
-    std::printf("[%u] %s", db.number(i), db.fullPath(i).c_str());
+void printEntry(const fpm::Database& db, uint32_t i, bool fullPath = true) {
+    std::printf("[%u] %s", db.number(i), fullPath ? db.fullPath(i).c_str() : db.name(i).c_str());
     if (db.isDir(i)) std::printf("/  (%u items)\n", db.childCount(i));
     else std::printf("  (%u bytes)\n", db.fileSize(i));
 }
@@ -82,7 +82,7 @@ struct Args {
     fpm::Charset charset = fpm::Charset::Auto;
     bool charsetGiven = false;
     std::string label, in;
-    bool children = false, count = false, skipHidden = false, contains = false;
+    bool children = false, count = false, skipHidden = false, contains = false, names = false;
     unsigned threads = 0;
 };
 
@@ -101,6 +101,7 @@ Args parseArgs(int argc, char** argv) {
         else if (s == "--threads") a.threads = static_cast<unsigned>(std::atoi(value().c_str()));
         else if (s == "--children") a.children = true;
         else if (s == "--contains") a.contains = true;
+        else if (s == "--names") a.names = true;
         else if (s == "--count") a.count = true;
         else if (s == "--skip-hidden") a.skipHidden = true;
         else if (s.size() > 1 && s[0] == '-' && s != "-") die("unknown option " + s);
@@ -162,8 +163,10 @@ int main(int argc, char** argv) {
             if (!fpm::Terminal::isInteractive()) die("the text UI needs an interactive terminal");
             fpm::runTui(db, dbPath);
         } else if (cmd == "info") {
-            std::printf("file:     %s\nversion:  %u\ncharset:  %s\nrecords:  %zu (%zu deleted)\n", dbPath.c_str(),
-                        db.formatVersion(), db.charsetSummary().c_str(), db.liveCount(), db.size() - db.liveCount());
+            std::printf("file:     %s\nversion:  %u (engine %u)\ncharset:  %s\nrecords:  %zu (%zu deleted)\n", dbPath.c_str(),
+                        db.formatVersion(), fpm::Database::kEngineVersion, db.charsetSummary().c_str(), db.liveCount(), db.size() - db.liveCount());
+            if (db.formatVersion() < fpm::Database::kEngineVersion)
+                std::printf("note:     older file format; saving upgrades it to version %u\n", fpm::Database::kEngineVersion);
             for (uint32_t m : db.children(fpm::kNoEntry)) {
                 printEntry(db, m);
                 if (db.requestedCharset() == fpm::Charset::Auto) std::printf("      names: %s\n", fpm::charsetName(db.charsetOfMedium(m)));
@@ -181,7 +184,7 @@ int main(int argc, char** argv) {
             if (!a.in.empty()) o.scope = parseRecord(a.in, db);
             fpm::SearchResult r = db.search(o);
             if (a.count) std::printf("%zu\n", r.hits.size());
-            else for (uint32_t h : r.hits) printEntry(db, h);
+            else for (uint32_t h : r.hits) printEntry(db, h, !a.names);
             std::fprintf(stderr, "%zu hits in %.1f ms (%u threads, %zu prehits of %zu records)\n", r.hits.size(), r.millis, r.threadsUsed, r.prehits, db.size());
         } else if (cmd == "dump") {
             for (uint32_t i = 0; i < db.size(); ++i) if (!db.deleted(i)) printEntry(db, i);

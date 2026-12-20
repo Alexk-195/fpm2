@@ -9,8 +9,10 @@ CXXFLAGS ?= -O2
 CXXFLAGS += -std=c++17 -Wall -Wextra -Isrc -pthread
 LDFLAGS  += -pthread
 
+# Windows: natively under MSYS2/MinGW (uname says MINGW*/MSYS*), or cross-compiling with a
+# mingw-w64 compiler, e.g.  make CXX=x86_64-w64-mingw32-g++-posix
 UNAME := $(shell uname -s 2>/dev/null)
-ifneq (,$(findstring MINGW,$(UNAME))$(findstring MSYS,$(UNAME)))
+ifneq (,$(findstring MINGW,$(UNAME))$(findstring MSYS,$(UNAME))$(findstring mingw,$(CXX)))
   EXE := .exe
   LDFLAGS += -static
 endif

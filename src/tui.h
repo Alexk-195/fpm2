@@ -11,7 +11,7 @@ namespace fpm {
 
 struct Model {
     enum class Mode { Browse, Results, Patterns };
-    enum class Prompt { None, Search, Goto, AddDir, AddLabel, EditPattern };
+    enum class Prompt { None, Search, Goto, AddDir, AddLabel, EditPattern, SearchIn };
 
     Database* db = nullptr;
     Mode mode = Mode::Browse;
@@ -21,7 +21,7 @@ struct Model {
     size_t top = 0;
     int pageRows = 10;           // visible list rows, set by the renderer
     bool showFullPath = true;    // in search results
-    bool scopeToFolder = false;  // search only below the current folder
+    uint32_t scopeRecord = kNoEntry;  // "Search in [xxx]": only below this record (kNoEntry = everything)
     bool includeChildren = false;
     bool plainIsSubstring = false;  // like the original, "word" means the exact name; toggle with w
     bool helpVisible = false;
@@ -31,6 +31,7 @@ struct Model {
     std::string status;
     double lastSearchMs = 0;
     size_t lastHits = 0;
+    size_t lastPrehits = 0;      // records the index prefilter let through
 
     Prompt prompt = Prompt::None;
     std::string input;

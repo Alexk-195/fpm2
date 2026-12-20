@@ -1,4 +1,4 @@
-// @file_purpose Declares the Database class that reads, searches, extends and writes legacy FPM catalog files (format v3/v4).
+// @file_purpose Declares the Database class that reads, searches, extends and writes legacy FPM catalog files (format v3-v5).
 #pragma once
 #include <array>
 #include <cstdint>
@@ -41,6 +41,12 @@ bool wildcardMatch(std::string_view pattern, std::string_view text);
 // (top-level entry) and auto-detected for each one separately.
 class Database {
 public:
+    // Newest file format this program reads and the one it always writes. Version 5 has the
+    // layout of version 4 (complemented index bits); the original program (engine 4) opens it
+    // without complaint because it only rejects files that are older than itself.
+    static constexpr uint8_t kEngineVersion = 5;
+    static constexpr uint8_t kOldestSupportedVersion = 3;
+
     // Throws std::runtime_error with a readable message on malformed input: unknown
     // parent ids, records that are not stored depth-first, and out-of-range offsets are
     // all rejected. The file is memory-mapped, not copied.
@@ -48,7 +54,7 @@ public:
     // `cs` is the code page new media are stored in (Charset::Utf8 keeps full Unicode but
     // the original Windows program cannot show it).
     void create(const std::string& path, Charset cs);
-    // Writes the database in format v4 (atomically: temp file + rename).
+    // Writes the database in the current format, kEngineVersion (atomically: temp file + rename).
     void save(const std::string& path);
 
     // Charset::Auto = detect per medium; anything else forces that code page everywhere.
@@ -64,7 +70,7 @@ public:
 
     bool loaded() const { return !path_.empty(); }
     const std::string& path() const { return path_; }
-    uint8_t formatVersion() const { return version_; }
+    uint8_t formatVersion() const { return version_; }  // of the file as loaded; kEngineVersion after create()/save()
     size_t size() const { return nodes_.size(); }  // entries incl. deleted
     size_t liveCount() const { return live_; }
     bool memoryMapped() const { return map_.mapped(); }

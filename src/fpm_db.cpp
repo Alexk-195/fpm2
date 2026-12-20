@@ -107,8 +107,9 @@ void Database::load(const std::string& path, Charset cs) {
     if (hdr < 4 || hdr + 4 + 7 + 1 > n) fail("Not an FPM database (bad header offset)");
     if (std::memcmp(d + hdr + 4, "FPM-DB", 7) != 0) fail("Not an FPM database (missing FPM-DB signature)");
     const uint8_t version = static_cast<uint8_t>(d[hdr + 11]);
-    if (version < 3 || version > 4)
-        fail("Unsupported FPM database version " + std::to_string(version) + " (supported: 3, 4)");
+    if (version < kOldestSupportedVersion || version > kEngineVersion)
+        fail("Unsupported FPM database version " + std::to_string(version) + " (supported: " +
+             std::to_string(kOldestSupportedVersion) + "-" + std::to_string(kEngineVersion) + ")");
     const size_t tab = hdr + rd32(d, n, hdr);
     if (tab + kIndexHeaderBytes > n) fail("Corrupt database: index table lies outside the file");
 
@@ -143,7 +144,7 @@ void Database::load(const std::string& path, Charset cs) {
         const size_t r = tab + firstRec + i * kIndexRecordBytes;
         uint32_t id = rd32(d, n, r), pid = rd32(d, n, r + 4);
         uint32_t p1 = rd32(d, n, r + 8), p2 = rd32(d, n, r + 12);
-        if (version >= 4) { p1 = ~p1; p2 = ~p2; }  // v4 stores the complement
+        if (version >= 4) { p1 = ~p1; p2 = ~p2; }  // v4 and later store the complement
         Node& nd = nodes[i];
         bits[i] = p1 | static_cast<uint64_t>(p2) << 32;
         nd.deleted = (p1 == 0 && p2 == 0);  // deleted records have their pattern bits cleared
@@ -207,7 +208,7 @@ void Database::create(const std::string& path, Charset cs) {
     nodes_.clear();
     bits_.clear();
     mediums_.clear();
-    version_ = 4;
+    version_ = kEngineVersion;
     live_ = 0;
     requested_ = Charset::Auto;
     setWriteCharset(cs);
@@ -402,7 +403,7 @@ void Database::save(const std::string& path) {
     std::string out;  // everything after the string stream
     std::string h("FPM-DB", 6);
     h.push_back('\0');
-    h.push_back(4);  // always written as v4
+    h.push_back(static_cast<char>(kEngineVersion));
     put32(h, 0); put32(h, 0); put32(h, 0);  // transient search state of the original program
     h.push_back(1); h.push_back(1);
     for (const std::string& pat : patterns_) { h += pat; h.push_back('\0'); }
@@ -441,6 +442,7 @@ void Database::save(const std::string& path) {
 #endif
     std::remove(path.c_str());  // rename() does not replace an existing file on Windows
     if (std::rename(tmp.c_str(), path.c_str()) != 0) fail("Cannot replace " + path);
+    version_ = kEngineVersion;  // what is in memory is now what is on disk
 }
 
 std::string Database::fullPath(uint32_t i, char sep) const {

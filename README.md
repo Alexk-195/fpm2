@@ -2,7 +2,7 @@
 
 Cross-platform text UI and command line tool for the *Fast Pattern Matching* catalog databases
 (`*.fpm`) written by the old Borland C++ Builder program. It reads those
-files (format versions 3 and 4), searches them, and can add new sources (scan a directory into
+files (format versions 3 to 5), searches them, and can add new sources (scan a directory into
 the catalog). Files it writes stay loadable by the original program. No third-party dependencies;
 C++17, POSIX terminals and the Windows console (VT mode).
 
@@ -14,6 +14,19 @@ C++17, POSIX terminals and the Windows console (VT mode).
 
 `build.sh` is a thin wrapper around the plain `Makefile` (`make`, `make test`).
 
+## Building for Windows
+
+Needs a MinGW-w64 GCC with POSIX threads (C++17, `std::thread`, `std::filesystem`).
+
+* **On Windows:** install [MSYS2](https://www.msys2.org), open the "MSYS2 MINGW64" shell and run
+  `pacman -S mingw-w64-x86_64-gcc make`, then `./build.sh` (produces `build/fpm2.exe`).
+* **Cross-compile from Linux:** `sudo apt install g++-mingw-w64-x86-64-posix make`, then
+  `make CXX=x86_64-w64-mingw32-g++-posix` (the `-posix` flavour is required for `std::thread`).
+
+The result is a single static `.exe` with no DLLs. Run it in Windows Terminal or a recent
+`cmd.exe`/PowerShell console (virtual-terminal sequences are needed for the text UI). The
+Windows code paths (console, memory mapping) have not been built or run yet.
+
 ## Use
 
     fpm2 db.fpm                      # text UI (in a terminal)
@@ -24,6 +37,7 @@ C++17, POSIX terminals and the Windows console (VT mode).
     fpm2 db.fpm find mp3 --contains  # a bare word matches anywhere (as if written *mp3*)
     fpm2 db.fpm find '*.m?3' --in 12 # * any run, ? one character; only below record 12
     fpm2 db.fpm find 'cd' --children --count
+    fpm2 db.fpm find '*.mp3' --names   # names without the path
     fpm2 db.fpm add /mnt/cdrom --label "Knoppix 3.2"   # create/extend the database and save
     fpm2 db.fpm dump
     fpm2 db.fpm patterns             # the 64 index patterns and how many records match each
@@ -31,7 +45,7 @@ C++17, POSIX terminals and the Windows console (VT mode).
     fpm2 db.fpm reindex
 
 Text UI keys: `/` search (whole name, `w` = bare words match anywhere), Enter/Right open, Backspace/Left up, `f` search only below the
-current folder, `i` matching folders list their contents, `p` full path/name, `g` go to record
+current folder, `n` search only below record N, `i` matching folders list their contents, `p` full path/name, `g` go to record
 number, `a` add a source, `P` show/edit the index patterns, `c` cycle the character set, `?` help, `q` quit.
 
 ## Notes

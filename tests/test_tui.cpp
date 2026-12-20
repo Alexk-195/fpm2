@@ -162,8 +162,8 @@ TEST(model_search_flow) {
 TEST(model_search_scope_and_options) {
     Fixture f;
     f.m.openFolder(0);
-    f.keys("f");  // scope = current folder (CD1)
-    CHECK(f.m.scopeToFolder);
+    f.keys("f");  // scope = the folder being shown (CD1)
+    CHECK(f.m.scopeRecord == 0);
     f.keys("/mp3");
     f.press(KeyType::Enter);
     CHECK(f.m.rows == (std::vector<uint32_t>{2, 3}));  // song2.mp3 on CD2 is out of scope
@@ -266,6 +266,8 @@ TEST(render_frame_content) {
     f.press(KeyType::Enter);
     lines = fpm::renderFrame(f.m, 80, 12);
     CHECK(plain(lines[1]).find("3 hits") != std::string::npos);
+    CHECK(f.m.lastPrehits >= 3 && f.m.lastPrehits <= f.db.size());
+    CHECK(plain(lines[1]).find("prehits: " + std::to_string(f.m.lastPrehits)) != std::string::npos);
     CHECK(plain(lines[2]).find("CD1/Music/Song.MP3") != std::string::npos);  // full path in results
     CHECK(plain(lines[2]).find("100 B") != std::string::npos);
     f.keys("p");  // names only
@@ -382,5 +384,47 @@ TEST(model_plain_words_match_whole_name_like_the_original) {
     f.press(KeyType::Enter);
     CHECK(f.m.rows == (std::vector<uint32_t>{2, 3, 6}));
     auto lines = fpm::renderFrame(f.m, 100, 12);
-    CHECK(plain(lines[1]).find("contains") != std::string::npos);
+    CHECK(plain(lines[lines.size() - 3]).find("[x] contains (w)") != std::string::npos);
+}
+
+TEST(model_search_in_record_number) {
+    Fixture f;
+    f.keys("n");
+    CHECK(f.m.prompt == fpm::Model::Prompt::SearchIn && f.m.input.empty());
+    f.keys("6");  // record 6 = CD2
+    f.press(KeyType::Enter);
+    CHECK(f.m.scopeRecord == 5);
+    f.keys("/mp3");
+    f.press(KeyType::Enter);
+    CHECK(f.m.rows == (std::vector<uint32_t>{6}));  // only song2.mp3 below CD2
+    auto lines = fpm::renderFrame(f.m, 100, 12);
+    CHECK(plain(lines[lines.size() - 3]).find("search in: [6] CD2") != std::string::npos);
+
+    f.keys("n");  // prompt starts with the current value
+    CHECK(f.m.input == "6");
+    f.press(KeyType::Backspace);
+    f.keys("99");
+    f.press(KeyType::Enter);
+    CHECK(f.m.scopeRecord == 5 && f.m.status.find("No such record: 99") == 0);  // unchanged on error
+    f.keys("n");
+    f.m.handleKey(Key{KeyType::Char, 21});
+    f.keys("0");
+    f.press(KeyType::Enter);
+    CHECK(f.m.scopeRecord == fpm::kNoEntry);
+    f.keys("/mp3");
+    f.press(KeyType::Enter);
+    CHECK(f.m.rows == (std::vector<uint32_t>{2, 3, 6}));
+}
+
+TEST(render_option_line_shows_the_switches) {
+    Fixture f;
+    auto opt = [&] { auto l = fpm::renderFrame(f.m, 100, 12); return plain(l[l.size() - 3]); };
+    CHECK(opt().find("[x] full path (p)") != std::string::npos);
+    CHECK(opt().find("[ ] children (i)") != std::string::npos);
+    CHECK(opt().find("[x] contains (w)") != std::string::npos);  // the fixture enables it
+    CHECK(opt().find("search in: all") != std::string::npos);
+    f.keys("pi");
+    CHECK(opt().find("[ ] full path (p)") != std::string::npos && opt().find("[x] children (i)") != std::string::npos);
+    f.keys("P");
+    CHECK(plain(fpm::renderFrame(f.m, 100, 12)[9]).find("full path") == std::string::npos);  // not shown for patterns
 }

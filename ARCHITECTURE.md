@@ -31,7 +31,7 @@ All integers are little-endian `uint32` (the original was an x86 Windows program
     offset 0            u32 hdr                      offset of the header block (= end of string stream)
     4 .. hdr            string records, back to back
     hdr                 u32 offsetToIndex            relative to hdr
-    hdr+4               "FPM-DB\0"  u8 version       version 3 or 4
+    hdr+4               "FPM-DB\0"  u8 version       version 3, 4 or 5
                         u32 firstMatchOffset, u32 aktID, u32 aktPEntry   transient search state
                         u8 EOF, u8 filtered
                         64 NUL-terminated pattern strings
@@ -54,7 +54,7 @@ Index table: a 20-byte header (`firstRecord`=20, entries per record=5, `firstFre
   scoped search and "include children" all rely on this.
 * There is no directory flag: an entry is a directory iff it has children.
 * `pattern1/2` are index acceleration bits: bit *i* is set if the upper-cased name matches
-  pattern *i* of the 64 header patterns. Version 4 stores them complemented; version 3 stores
+  pattern *i* of the 64 header patterns. Versions 4 and 5 store them complemented; version 3 stores
   them as is. Both zero means the record is deleted (the old program clears them on delete, and
   a deleted record takes its subtree with it).
 * The index needs at least one spare record after the last used one (the old program writes a
@@ -114,7 +114,7 @@ with 183k prehits; a plain scan of all names took 54 ms (12 threads) / 200 ms (o
 
 **Writing is append-only.** `addEntry` appends to the string stream and the node vector; only the
 most recently added top-level subtree can grow (enforced), which keeps subtrees contiguous and
-IDs ascending, the invariants above. `save` rebuilds the whole file as v4 (also upgrading v3
+IDs ascending, the invariants above. `save` rebuilds the whole file as version 5, `Database::kEngineVersion` (also upgrading v3/v4
 files) and replaces the target atomically via a temp file and rename. Pattern bits for new
 entries are computed with the database's own 64 patterns (kept from the loaded file) over the
 upper-cased raw bytes, matching what the old program would have written; a test compares them
@@ -169,5 +169,7 @@ backend in `term.cpp` is written to the Win32 API but has not been compiled or r
 * 32-bit sizes (a 5 GB file is stored as 4 GB - 1).
 * Empty directories are indistinguishable from files.
 * Records cannot be deleted or edited from FPM2 (patterns can); deleted records from old files are honoured.
-* Format versions below 3 are rejected.
+* Format versions below 3 and above 5 are rejected. Version 5 has the layout of version 4; the
+  original program (engine 4) opens it, because it only complains about files older than itself,
+  and writes version 4 back when it re-saves.
 * Wide (CJK) characters are counted as one column in the TUI.

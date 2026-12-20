@@ -76,8 +76,8 @@ TEST(charset_detection) {
     CHECK(detectCharset(ascii, 2) == Charset::Cp1252);
 }
 
-TEST(read_v3_and_v4) {
-    for (uint8_t v : {uint8_t(3), uint8_t(4)}) {
+TEST(read_v3_v4_v5) {
+    for (uint8_t v : {uint8_t(3), uint8_t(4), uint8_t(5)}) {
         fpm::Database db;
         db.load(writeTemp(buildDb(kSample, v)), fpm::Charset::Cp1252);
         CHECK(db.formatVersion() == v);
@@ -181,7 +181,7 @@ TEST(write_read_round_trip) {
 
     fpm::Database back;
     back.load(tempPath("rt.fpm"));
-    CHECK(back.formatVersion() == 4);
+    CHECK(back.formatVersion() == fpm::Database::kEngineVersion);
     CHECK(back.charset() == fpm::Charset::Utf8);
     CHECK(back.size() == db.size());
     for (uint32_t i = 0; i < db.size(); ++i) {
@@ -208,7 +208,7 @@ TEST(save_keeps_original_format_layout) {
     std::string f = readFile(tempPath("lay.fpm"));
     auto u32 = [&](size_t o) { uint32_t v; std::memcpy(&v, f.data() + o, 4); return v; };
     uint32_t hdr = u32(0);
-    CHECK(f.compare(hdr + 4, 6, "FPM-DB") == 0 && f[hdr + 10] == 0 && f[hdr + 11] == 4);
+    CHECK(f.compare(hdr + 4, 6, "FPM-DB") == 0 && f[hdr + 10] == 0 && f[hdr + 11] == 5);
     size_t tab = hdr + u32(hdr);
     CHECK(u32(tab) == 20 && u32(tab + 4) == 5);
     uint32_t firstFree = u32(tab + 8), lastFree = u32(tab + 16), mem = u32(tab + 12);
@@ -250,7 +250,7 @@ TEST(appending_to_existing_database) {
 
     fpm::Database back;
     back.load(tempPath("app.fpm"), fpm::Charset::Cp1252);
-    CHECK(back.formatVersion() == 4);  // upgraded on save
+    CHECK(back.formatVersion() == 5);  // upgraded on save
     CHECK(back.size() == 9);
     CHECK(back.deleted(3) && back.liveCount() == 8);  // deleted record survives the upgrade
     CHECK(back.fullPath(8) == "CD3/new.mp3");
@@ -338,7 +338,10 @@ TEST(malformed_files_are_rejected) {
     CHECK(threw);
     threw = false;
     try { db.load(writeTemp(buildDb({{"A", 0, -1, false}}, 2))); } catch (const std::runtime_error&) { threw = true; }
-    CHECK(threw);  // unsupported version
+    CHECK(threw);  // too old
+    threw = false;
+    try { db.load(writeTemp(buildDb({{"A", 0, -1, false}}, 6))); } catch (const std::runtime_error& e) { threw = std::string(e.what()).find("3-5") != std::string::npos; }
+    CHECK(threw);  // newer than this program knows
     // every truncation of a valid file must fail cleanly, never crash
     for (size_t cut = 0; cut < good.size(); cut += 7) {
         try { db.load(writeTemp(good.substr(0, cut))); } catch (const std::runtime_error&) {}
@@ -585,4 +588,19 @@ TEST(index_prefilter_skips_records_but_never_changes_results) {
     CHECK(db.search(o).prehits < db.size() - 1);
     o.plainIsSubstring = false;  // exact: only the file literally named fpm.cpp (case-insensitive)
     CHECK(db.search(o).hits == (std::vector<uint32_t>{1}));  // the prefilter really skipped records (no 'f','p','m' => out)
+}
+
+TEST(engine_and_file_version_are_5) {
+    CHECK(fpm::Database::kEngineVersion == 5);
+    fpm::Database db;
+    db.load(writeTemp(buildDb(kSample, 3)), fpm::Charset::Cp1252);
+    CHECK(db.formatVersion() == 3);  // reports the file as loaded ...
+    db.save(tempPath("v5.fpm"));
+    CHECK(db.formatVersion() == 5);  // ... and 5 once it has been written
+    std::string f = readFile(tempPath("v5.fpm"));
+    uint32_t hdr; std::memcpy(&hdr, f.data(), 4);
+    CHECK(static_cast<unsigned char>(f[hdr + 11]) == 5);
+    fpm::Database fresh;
+    fresh.create(tempPath("v5b.fpm"), fpm::Charset::Utf8);
+    CHECK(fresh.formatVersion() == 5);
 }

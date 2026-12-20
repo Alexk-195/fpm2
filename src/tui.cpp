@@ -94,10 +94,11 @@ void Model::runSearch(const std::string& pattern) {
     o.pattern = pattern;
     o.includeChildren = includeChildren;
     o.plainIsSubstring = plainIsSubstring;
-    if (scopeToFolder && folder != kNoEntry) o.scope = folder;
+    o.scope = scopeRecord;
     SearchResult r = db->search(o);
     query = pattern;
     lastHits = r.hits.size();
+    lastPrehits = r.prehits;
     lastSearchMs = r.millis;
     rows = std::move(r.hits);
     mode = Mode::Results;
@@ -217,6 +218,19 @@ void Model::submitPrompt() {
             break;
         case Prompt::AddLabel: addSource(pendingDir, text); break;
         case Prompt::EditPattern: editPattern(text); break;
+        case Prompt::SearchIn: {
+            uint32_t nr = static_cast<uint32_t>(std::strtoul(text.c_str(), nullptr, 10));
+            if (nr == 0) {
+                scopeRecord = kNoEntry;
+                status = "Searching the whole database";
+            } else if (nr > db->size() || db->deleted(nr - 1)) {
+                status = "No such record: " + std::to_string(nr);
+            } else {
+                scopeRecord = nr - 1;
+                status = "Searching below [" + std::to_string(nr) + "] " + db->fullPath(nr - 1);
+            }
+            break;
+        }
         case Prompt::None: break;
     }
 }
@@ -265,7 +279,12 @@ void Model::handleKey(const Key& k) {
                 case 'g': prompt = Prompt::Goto; input.clear(); break;
                 case 'a': prompt = Prompt::AddDir; input.clear(); break;
                 case 'c': cycleCharset(); break;
-                case 'f': scopeToFolder = !scopeToFolder; status = scopeToFolder ? "Search scope: current folder" : "Search scope: whole database"; break;
+                case 'f':  // toggle: search only below the folder being shown
+                    if (scopeRecord != kNoEntry) scopeRecord = kNoEntry;
+                    else if (folder != kNoEntry) scopeRecord = folder;
+                    status = scopeRecord != kNoEntry ? "Search scope: below " + db->fullPath(scopeRecord) : std::string("Search scope: whole database");
+                    break;
+                case 'n': prompt = Prompt::SearchIn; input = scopeRecord == kNoEntry ? "" : std::to_string(db->number(scopeRecord)); break;
                 case 'i': includeChildren = !includeChildren; status = includeChildren ? "Matching folders list their contents" : "Only matching entries are listed"; break;
                 case 'w': plainIsSubstring = !plainIsSubstring; status = plainIsSubstring ? "A word without * or ? now matches anywhere in the name" : "A word without * or ? must match the whole name (like the original program)"; break;
                 case 'p': showFullPath = !showFullPath; break;
@@ -297,7 +316,8 @@ std::vector<std::string> helpLines() {
         "    /   search, case-insensitive: * any run, ? one char, the WHOLE name must match",
         "        (like the original: use *mp3* to find names containing mp3)",
         "    w   toggle: a word without * or ? matches anywhere (as if written *word*)",
-        "    f   toggle: search only below the current folder",
+        "    f   toggle: search only below the folder being shown",
+        "    n   search only below record number N (0 = everything); shown on the options line",
         "    i   toggle: a matching folder also lists its contents",
         "    p   toggle: full path / name only in results",
         "    g   go to record number",
@@ -316,7 +336,7 @@ std::vector<std::string> renderFrame(Model& m, int width, int height) {
     height = std::max(height, 6);
     const size_t W = static_cast<size_t>(width);
     const Database& db = *m.db;
-    m.pageRows = height - 4;
+    m.pageRows = height - 5;
     m.scrollIntoView();
 
     std::vector<std::string> out;
@@ -329,9 +349,7 @@ std::vector<std::string> renderFrame(Model& m, int width, int height) {
     if (m.mode == Model::Mode::Results) {
         char ms[32];
         std::snprintf(ms, sizeof ms, "%.1f", m.lastSearchMs);
-        loc = "Search \"" + m.query + "\": " + std::to_string(m.lastHits) + " hits in " + ms + " ms  [" + (m.plainIsSubstring ? "contains" : "whole name") + ", " +
-              (m.scopeToFolder && m.folder != kNoEntry ? "below " + db.fullPath(m.folder) : std::string("whole database")) +
-              "]  Esc = back";
+        loc = "Search \"" + m.query + "\": " + std::to_string(m.lastHits) + " hits in " + ms + " ms, prehits: " + std::to_string(m.lastPrehits) + "  Esc = back";
     } else if (m.mode == Model::Mode::Patterns) {
         loc = "Index patterns (the original program's search index)  Enter/e = edit, Esc = back";
     } else {
@@ -372,6 +390,15 @@ std::vector<std::string> renderFrame(Model& m, int width, int height) {
         }
     }
 
+    // Option line: the same switches as the original's checkboxes.
+    auto box = [](bool on, const char* label, const char* key) { return std::string(on ? "[x] " : "[ ] ") + label + " (" + key + ")  "; };
+    std::string opts = " ";
+    if (m.mode != Model::Mode::Patterns) {
+        opts += box(m.showFullPath, "full path", "p") + box(m.includeChildren, "children", "i") + box(m.plainIsSubstring, "contains", "w");
+        opts += "search in: " + (m.scopeRecord == kNoEntry ? std::string("all") : "[" + std::to_string(db.number(m.scopeRecord)) + "] " + db.name(m.scopeRecord)) + " (n/f)";
+    }
+    out.push_back(std::string(kDimStyle) + fit(opts, W) + kReset);
+
     std::string detail;
     if (m.mode == Model::Mode::Patterns) {
         if (uint32_t sel = m.selected(); sel != kNoEntry)
@@ -389,6 +416,7 @@ std::vector<std::string> renderFrame(Model& m, int width, int height) {
         case Model::Prompt::Goto: foot = "Go to record #: " + m.input + "_"; break;
         case Model::Prompt::AddDir: foot = "Add source - directory to scan: " + m.input + "_"; break;
         case Model::Prompt::AddLabel: foot = "Medium label (empty = folder name): " + m.input + "_"; break;
+        case Model::Prompt::SearchIn: foot = "Search in record # (0 = everything): " + m.input + "_"; break;
         case Model::Prompt::EditPattern: foot = "Pattern " + std::to_string(m.editIndex) + " (* any run, ? one char): " + m.input + "_"; break;
         case Model::Prompt::None:
             foot = !m.status.empty() ? m.status
