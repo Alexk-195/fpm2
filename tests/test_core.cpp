@@ -814,3 +814,39 @@ TEST(live_search_worker_keeps_only_the_newest_request) {
     for (int i = 0; i < 4000 && live.busy(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
     CHECK(live.take(u) && u.generation == again && u.result.hits.size() == 11111);  // file19, file19x, ... still works
 }
+
+TEST(case_sensitive_search) {
+    fpm::Database db;
+    db.load(writeTemp(buildDb({{"M", 0, -1, false}, {"README", 1, 0, false}, {"Readme", 1, 0, false}, {"readme.txt", 1, 0, false},
+                              {"\xC3\x9C" "ber.doc", 1, 0, false}, {"\xC3\xBC" "ber.doc", 1, 0, false}})), fpm::Charset::Utf8);
+    auto run = [&](const char* pat, bool cs, bool contains = false) {
+        fpm::SearchOptions o;
+        o.pattern = pat;
+        o.caseSensitive = cs;
+        o.contains = contains;
+        return db.search(o).hits;
+    };
+    using V = std::vector<uint32_t>;
+    CHECK(run("readme", false) == (V{1, 2}));       // insensitive: README and Readme
+    CHECK(run("readme", true).empty());
+    CHECK(run("Readme", true) == (V{2}));           // exact, case-sensitive
+    CHECK(run("README", true) == (V{1}));
+    CHECK(run("Read*", true) == (V{2}));            // anchored wildcard
+    CHECK(run("read", true, true) == (V{3}));       // *read* matches only readme.txt
+    CHECK(run("*ead*", true) == (V{2, 3}));
+    CHECK(run("read", false, true) == (V{1, 2, 3}));
+    CHECK(run("R?adme", true) == (V{2}));           // '?' matches any one character, the rest is case-sensitive
+    CHECK(run("\xC3\xBC" "ber.doc", false) == (V{4, 5}));  // non-ASCII letters fold too ...
+    CHECK(run("\xC3\xBC" "ber.doc", true) == (V{5}));      // ... unless the search is case-sensitive
+    CHECK(run("*\xC3\x9C*", true) == (V{4}));
+    // the index prefilter must not hide case-sensitive hits
+    fpm::Database big;
+    big.create(tempPath("cs.fpm"), fpm::Charset::Cp1252);
+    uint32_t m = big.addEntry("D", 0, fpm::kNoEntry);
+    big.addEntry("Fpm.cpp", 1, m);
+    big.addEntry("fpm.cpp", 1, m);
+    fpm::SearchOptions o;
+    o.pattern = "Fpm.cpp";
+    o.caseSensitive = true;
+    CHECK(big.search(o).hits == (V{1}));
+}

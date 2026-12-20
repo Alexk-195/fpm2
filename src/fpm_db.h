@@ -17,8 +17,10 @@ constexpr uint32_t kNoEntry = 0xFFFFFFFFu;
 struct SearchOptions {
     // '*' = any run, '?' = exactly one character. Like the original program, the pattern must
     // match the whole name: "readme" finds only files named exactly readme, "*readme*" finds
-    // names containing it. The match is case-insensitive.
+    // names containing it.
     std::string pattern;
+    // The match is case-insensitive by default; with this set, "Readme" no longer finds "README".
+    bool caseSensitive = false;
     // "Contains" convenience: a '*' is added at the front and at the back where missing, so
     // "readme", "readme*" and "a?c" mean "*readme*", "*readme*" and "*a?c*".
     bool contains = false;

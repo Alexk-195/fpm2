@@ -28,6 +28,7 @@ struct Model {
     bool showFullPath = true;    // in search results
     uint32_t scopeRecord = kNoEntry;  // "Search in [xxx]": only below this record (kNoEntry = everything)
     bool includeChildren = false;
+    bool caseSensitive = false;  // s toggles
     bool contains = false;  // like the original, "word" means the exact name; toggle with w
     bool helpVisible = false;
     size_t charsetChoice = 0;    // position in the charset cycle (0 = auto-detect)

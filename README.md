@@ -39,6 +39,7 @@ Windows code paths (console, memory mapping) have not been built or run yet.
     fpm2 db.fpm find '*mp3*'         # names containing mp3 (case-insensitive, whole name must match)
     fpm2 db.fpm find 'readme'        # only names that are exactly "readme", like the original
     fpm2 db.fpm find mp3 --contains  # adds * in front and back where missing (same as *mp3*)
+    fpm2 db.fpm find '*Readme*' --case   # case-sensitive (default: upper/lower case are the same)
     fpm2 db.fpm find '*.m?3' --in 12 # * any run, ? one character; only below record 12
     fpm2 db.fpm find 'cd' --children --count
     fpm2 db.fpm find '*.mp3' --names   # names without the path
@@ -49,7 +50,8 @@ Windows code paths (console, memory mapping) have not been built or run yet.
     fpm2 db.fpm reindex
 
 Text UI keys: `/` search as you type (whole name; `w` = contains: `*` is added at the front and back where missing), Enter/Right open, Backspace/Left up, `f` search only below the
-current folder, `n` search only below record N, `i` matching folders list their contents, `p` full path/name, `g` go to record
+current folder, `n` search only below record N, `i` matching folders list their contents, `s` case-sensitive,
+`p` full path/name, `g` go to record
 number, `a` add a source, `P` show/edit the index patterns, `c` cycle the character set, `?` help, `q` quit.
 
 ## Notes

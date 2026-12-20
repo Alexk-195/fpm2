@@ -505,7 +505,7 @@ uint64_t Database::subtreeBytes(uint32_t i) const {
 SearchResult Database::search(const SearchOptions& opt) const {
     const auto t0 = std::chrono::steady_clock::now();
     SearchResult res;
-    std::string pat = foldCase(opt.pattern);
+    std::string pat = opt.caseSensitive ? opt.pattern : foldCase(opt.pattern);
     if (opt.contains) {
         if (pat.empty() || pat.front() != '*') pat.insert(pat.begin(), '*');
         if (pat.back() != '*') pat.push_back('*');
@@ -516,7 +516,9 @@ SearchResult Database::search(const SearchOptions& opt) const {
     const bool literal = !exact && pat.size() > 2 && pat.front() == '*' && pat.find_first_of("*?", 1) == pat.size() - 1;
     const std::string_view lit = literal ? std::string_view(pat).substr(1, pat.size() - 2) : std::string_view();
 
-    // Index prefilter, as in the original program: every pattern that the filter text itself
+    // Index prefilter (built on upper-cased names, so it is also right for case-sensitive
+    // searches: a record that matches "Fpm" exactly certainly matches "FPM" ignoring case).
+    // As in the original program: every pattern that the filter text itself
     // matches must also match the record, so a record whose bit for such a pattern is clear
     // cannot be a hit. Only patterns that make this implication sound are used: pure ASCII
     // and without '?' (then the filter's literal characters are a subset of the record's).
@@ -569,7 +571,8 @@ SearchResult Database::search(const SearchOptions& opt) const {
             for (size_t k = from; k < to; ++k) {
                 if ((need & ~bits[k]) != 0) continue;
                 ++pre;
-                const std::string& name = nodes_[begin + k].folded;
+                const Node& nd = nodes_[begin + k];
+                const std::string& name = opt.caseSensitive ? nd.name : nd.folded;
                 match[k] = exact ? name == pat : literal ? name.find(lit) != std::string::npos : wildcardMatch(pat, name);
             }
             blockPrehits[b] = pre;

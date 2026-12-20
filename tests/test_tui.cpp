@@ -564,3 +564,26 @@ TEST(live_search_caps_the_number_of_hits_shown) {
     f.press(KeyType::Enter);
     CHECK(f.m.rows == (std::vector<uint32_t>{2, 3, 6}));  // Enter shows everything
 }
+
+TEST(model_case_sensitive_toggle_applies_to_live_and_full_search) {
+    std::vector<Rec> recs = {{"M", 0, -1, false}, {"README", 1, 0, false}, {"Readme", 1, 0, false}, {"readme", 1, 0, false}};
+    fpm::Database db;
+    db.load(writeFile(tempPath("cs_tui.fpm"), buildDb(recs)), fpm::Charset::Cp1252);
+    fpm::Model m;
+    m.db = &db;
+    m.openFolder(fpm::kNoEntry);
+    using V = std::vector<uint32_t>;
+    for (char ch : std::string("/readme")) m.handleKey(Key{KeyType::Char, static_cast<uint32_t>(ch)});
+    waitForLive(m);
+    CHECK(m.rows == (V{1, 2, 3}));
+    m.handleKey(Key{KeyType::Escape, 0});
+    m.handleKey(Key{KeyType::Char, 's'});
+    CHECK(m.caseSensitive && m.status.find("Case-sensitive") == 0);
+    for (char ch : std::string("/Readme")) m.handleKey(Key{KeyType::Char, static_cast<uint32_t>(ch)});
+    waitForLive(m);
+    CHECK(m.rows == (V{2}));
+    m.handleKey(Key{KeyType::Enter, 0});
+    CHECK(m.rows == (V{2}));
+    auto lines = fpm::renderFrame(m, 110, 12);
+    CHECK(plain(lines[lines.size() - 3]).find("[x] case (s)") != std::string::npos);
+}

@@ -44,7 +44,7 @@ void usage() {
         "  reindex                recompute all index bits from the patterns and save\n"
         "\n"
         "find options:  --in N (only below record N)  --contains (add * at the front and back\n"
-        "               where missing)  --names (print names without the path)  --children (list contents of matching\n"
+        "               where missing)  --case (case-sensitive)  --names (print names without the path)  --children (list contents of matching\n"
         "               folders)  --count (print only the number of hits)  --threads T\n"
         "add options:   --label L (medium name, default: folder name)  --skip-hidden\n"
         "global:        --charset auto|1251|1252|latin1|utf8   code page of stored names.\n"
@@ -86,7 +86,7 @@ struct Args {
     fpm::Charset charset = fpm::Charset::Auto;
     bool charsetGiven = false;
     std::string label, in;
-    bool children = false, count = false, skipHidden = false, contains = false, names = false;
+    bool children = false, count = false, skipHidden = false, contains = false, names = false, caseSensitive = false;
     unsigned threads = 0;
 };
 
@@ -107,6 +107,7 @@ Args parseArgs(int argc, char** argv) {
         else if (s == "--children") a.children = true;
         else if (s == "--contains") a.contains = true;
         else if (s == "--names") a.names = true;
+        else if (s == "--case") a.caseSensitive = true;
         else if (s == "--count") a.count = true;
         else if (s == "--skip-hidden") a.skipHidden = true;
         else if (s.size() > 1 && s[0] == '-' && s != "-") die("unknown option " + s);
@@ -185,6 +186,7 @@ int main(int argc, char** argv) {
             o.pattern = a.pos[2];
             o.includeChildren = a.children;
             o.contains = a.contains;
+            o.caseSensitive = a.caseSensitive;
             o.threads = a.threads;
             if (!a.in.empty()) o.scope = parseRecord(a.in, db);
             fpm::SearchResult r = db.search(o);

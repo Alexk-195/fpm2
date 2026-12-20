@@ -94,6 +94,7 @@ void Model::runSearch(const std::string& pattern) {
     o.pattern = pattern;
     o.includeChildren = includeChildren;
     o.contains = contains;
+    o.caseSensitive = caseSensitive;
     o.scope = scopeRecord;
     SearchResult r = db->search(o);
     query = pattern;
@@ -290,6 +291,7 @@ bool Model::pollLive() {
             SearchOptions o;
             o.pattern = input;
             o.contains = contains;
+            o.caseSensitive = caseSensitive;
             o.includeChildren = includeChildren;
             o.scope = scopeRecord;
             o.maxResults = liveCap;
@@ -438,6 +440,7 @@ void Model::handleKey(const Key& k) {
                 case 'n': prompt = Prompt::SearchIn; input = scopeRecord == kNoEntry ? "" : std::to_string(db->number(scopeRecord)); break;
                 case 'i': includeChildren = !includeChildren; status = includeChildren ? "Matching folders list their contents" : "Only matching entries are listed"; break;
                 case 'w': contains = !contains; status = contains ? "Contains: * is added at the front and back of the search text where missing" : "Search text is used exactly as typed (whole name must match, like the original program)"; break;
+                case 's': caseSensitive = !caseSensitive; status = caseSensitive ? "Case-sensitive search" : "Case-insensitive search"; break;
                 case 'p': showFullPath = !showFullPath; break;
                 case 'j': move(1); break;
                 case 'k': move(-1); break;
@@ -471,6 +474,7 @@ std::vector<std::string> helpLines() {
         "    f   toggle: search only below the folder being shown",
         "    n   search only below record number N (0 = everything); shown on the options line",
         "    i   toggle: a matching folder also lists its contents",
+        "    s   toggle: case-sensitive search (default: upper/lower case are the same)",
         "    p   toggle: full path / name only in results",
         "    g   go to record number",
         "  Database",
@@ -576,7 +580,7 @@ std::vector<std::string> renderFrame(Model& m, int width, int height) {
     auto box = [](bool on, const char* label, const char* key) { return std::string(on ? "[x] " : "[ ] ") + label + " (" + key + ")  "; };
     std::string opts = " ";
     if (m.mode != Model::Mode::Patterns) {
-        opts += box(m.showFullPath, "full path", "p") + box(m.includeChildren, "children", "i") + box(m.contains, "contains", "w");
+        opts += box(m.showFullPath, "full path", "p") + box(m.includeChildren, "children", "i") + box(m.contains, "contains", "w") + box(m.caseSensitive, "case", "s");
         opts += "search in: " + (m.scopeRecord == kNoEntry ? std::string("all") : "[" + std::to_string(db.number(m.scopeRecord)) + "] " + db.name(m.scopeRecord)) + " (n/f)";
     }
     out.push_back(std::string(kDimStyle) + fit(opts, W) + kReset);
