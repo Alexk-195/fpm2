@@ -29,14 +29,13 @@ uint32_t rd32(const char* d, size_t n, size_t off) {
     return v;
 }
 
-// Defaults for new databases: ids 45-48, 50, 54, 55 were retuned from the original music/
-// vocabulary (RU, MIX, HIT, BEST, RAR, MP3, WAV) to source code, documents and archives.
+// Vocabulary source code, documents and archives.
 // Existing databases keep the patterns stored in their header.
 const char* const kDefaultPatterns[kNumPatterns] = {
     "*A*", "*B*", "*C*", "*D*", "*E*", "*F*", "*G*", "*H*", "*I*", "*J*", "*K*", "*L*", "*M*",
     "*N*", "*O*", "*P*", "*Q*", "*R*", "*S*", "*T*", "*U*", "*V*", "*W*", "*X*", "*Y*", "*Z*",
-    "*\xC4*", "*\xD6*", "*\xDC*", "*1*", "*2*", "*3*", "*4*", "*5*", "*6*", "*7*", "*8*", "*9*",
-    "*0*", "*.*", "*.JP*G", "*.BMP", "*.TXT", "*.EXE", "*SE*", "*.PDF", "*.CPP", "*.H", "*.PY",
+    "*_*", "*-*", "*.*", "*1*", "*2*", "*3*", "*4*", "*5*", "*6*", "*7*", "*8*", "*9*",
+    "*0*", "*.MP*", "*.JP*G", "*.MD", "*.TXT", "*.EXE", "*", "*.PDF", "*.C*", "*.H*", "*.PY",
     "*.ZIP", "*.GZ", "*", "*", "*", "*.DOC*", "*.JS", "*<*>*", "*OU*", "*EA*", "*SH*", "*", "*",
     "*", "*"};
 

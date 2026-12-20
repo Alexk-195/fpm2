@@ -511,7 +511,7 @@ TEST(patterns_display_change_and_reindex) {
     db.addEntry("holiday.jpg", 2, m);
     db.addEntry("M\xC3\xBCller.txt", 3, m);
     CHECK(db.pattern(0) == "*A*" && db.pattern(42) == "*.TXT" && db.pattern(63) == "*");
-    CHECK(db.pattern(28) == "*\xC3\x9C*");  // raw 0xDC is shown as U-umlaut
+    CHECK(db.pattern(26) == "*_*" && db.pattern(28) == "*.*" && db.pattern(39) == "*.MP*");  // the defaults
     CHECK(db.patternHits(42) == 1);            // only M\xC3\xBCller.txt
     CHECK(db.patternHits(40) == 1);            // *.JP*G: holiday.jpg
     CHECK(db.patternHits(63) == 4);            // "*" matches every record
