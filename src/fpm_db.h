@@ -41,9 +41,10 @@ bool wildcardMatch(std::string_view pattern, std::string_view text);
 // (top-level entry) and auto-detected for each one separately.
 class Database {
 public:
-    // Newest file format this program reads and the one it always writes. Version 5 has the
-    // layout of version 4 (complemented index bits); the original program (engine 4) opens it
-    // without complaint because it only rejects files that are older than itself.
+    // Newest file format this program reads and the one it always writes. Version 5 is the
+    // layout of version 4 (complemented index bits) plus optional 4-byte size trailers after
+    // a record's name for files of 4 GiB or more. The original program (engine 4) opens it
+    // without complaint (it only rejects files older than itself) and never reads past a name.
     static constexpr uint8_t kEngineVersion = 5;
     static constexpr uint8_t kOldestSupportedVersion = 3;
 
@@ -78,7 +79,7 @@ public:
     const std::string& name(uint32_t i) const { return nodes_[i].name; }
     uint32_t parent(uint32_t i) const { return nodes_[i].parent; }
     uint32_t depth(uint32_t i) const { return nodes_[i].depth; }
-    uint32_t fileSize(uint32_t i) const { return nodes_[i].size; }
+    uint64_t fileSize(uint32_t i) const { return nodes_[i].size; }  // full 64-bit size
     bool deleted(uint32_t i) const { return nodes_[i].deleted; }
     bool isDir(uint32_t i) const { return nodes_[i].childCount > 0; }
     uint32_t childCount(uint32_t i) const { return nodes_[i].childCount; }
@@ -108,13 +109,17 @@ public:
     // Replaces pattern i (0..62; 63 must stay "*": a record with no bits set counts as deleted)
     // and recomputes all index bits. Throws std::runtime_error on a bad number or empty pattern.
     void setPattern(size_t i, std::string_view utf8Pattern);
-    void reindex();                            // recomputes the index bits of all live records
+    // Recomputes the index bits of all live records, spread over `threads` threads (0 = one per
+    // hardware thread; fewer if there are fewer than `minPerThread` records per thread).
+    void reindex(unsigned threads = 0, size_t minPerThread = 65536);
 
     // --- appending (new records go to the end, so subtrees stay contiguous) ---
     // parent == kNoEntry starts a new medium stored in the write charset; otherwise `parent`
     // must belong to the last medium (what a depth-first scan produces). Returns the new
     // entry index. `lossy` counts characters the code page could not store.
-    uint32_t addEntry(std::string_view utf8Name, uint32_t size, uint32_t parent, size_t* lossy = nullptr);
+    // `size` is stored as 32 bits in the record like the original, plus a 4-byte trailer with the
+    // high half for files of 4 GiB or more (invisible to the original program).
+    uint32_t addEntry(std::string_view utf8Name, uint64_t size, uint32_t parent, size_t* lossy = nullptr);
     // Drops everything from top-level entry `firstIdx` on. Only possible for media added
     // since load()/create(), because the loaded file itself is immutable.
     void removeFrom(uint32_t firstIdx);
@@ -125,7 +130,7 @@ private:
         std::string folded;  // case-folded name for matching
         uint32_t rawOff = 0;     // logical stream offset of the raw name bytes
         uint32_t rawLen = 0;
-        uint32_t size = 0;
+        uint64_t size = 0;
         uint32_t parent = kNoEntry;
         uint32_t depth = 0;
         uint32_t subtreeEnd = 0;
@@ -146,7 +151,8 @@ private:
     }
     uint32_t recordId(const Node& nd) const { return nd.rawOff - 8 - nd.rawLen - 1; }
     void decodeNames();
-    void generatePatterns(std::string_view upperRawName, uint32_t& p1, uint32_t& p2) const;
+    // `upperRawName` must be NUL terminated (the stream stores it that way).
+    void generatePatterns(const char* upperRawName, uint32_t& p1, uint32_t& p2) const;
     void materialize();  // copies the mapped part into tail_ so the file can be replaced (Windows)
 
     std::string path_;

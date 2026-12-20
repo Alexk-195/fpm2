@@ -1,10 +1,12 @@
 // @file_purpose Declares the text UI model (state and key handling) and the frame renderer.
 #pragma once
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "fpm_db.h"
+#include "scan.h"
 #include "term.h"
 
 namespace fpm {
@@ -39,7 +41,6 @@ struct Model {
     std::vector<size_t> patternHits;  // records matching each pattern (Patterns mode)
     std::string pendingDir;      // directory typed in the AddDir prompt
     std::string dbPath;          // where additions are saved
-    std::function<void()> refresh;  // redraws the screen during long operations
 
     void openFolder(uint32_t f, uint32_t select = kNoEntry);
     void runSearch(const std::string& pattern);
@@ -54,6 +55,14 @@ struct Model {
     void move(long delta);
     void handleKey(const Key& k);
     void addSource(const std::string& dir, const std::string& label);
+    // A source being added runs in a background ScanJob. While it runs the UI never touches the
+    // database (the writer thread owns it); it only shows the progress snapshot taken by poll().
+    std::unique_ptr<ScanJob> job;
+    ScanProgress scanProgress;
+    std::string scanLabel;       // what is being added, for the progress screen
+    bool scanning() const { return job != nullptr; }
+    void poll();                 // call regularly: refreshes progress, finishes a completed scan
+    void cancelScan();
     uint32_t selected() const { return cursor < rows.size() ? rows[cursor] : kNoEntry; }
 
 private:

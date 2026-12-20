@@ -74,7 +74,7 @@ uint32_t parseRecord(const std::string& s, const fpm::Database& db) {
 void printEntry(const fpm::Database& db, uint32_t i, bool fullPath = true) {
     std::printf("[%u] %s", db.number(i), fullPath ? db.fullPath(i).c_str() : db.name(i).c_str());
     if (db.isDir(i)) std::printf("/  (%u items)\n", db.childCount(i));
-    else std::printf("  (%u bytes)\n", db.fileSize(i));
+    else std::printf("  (%llu bytes)\n", static_cast<unsigned long long>(db.fileSize(i)));
 }
 
 struct Args {

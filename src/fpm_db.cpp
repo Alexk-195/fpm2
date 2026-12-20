@@ -29,12 +29,15 @@ uint32_t rd32(const char* d, size_t n, size_t off) {
     return v;
 }
 
+// Defaults for new databases: ids 45-48, 50, 54, 55 were retuned from the original music/
+// vocabulary (RU, MIX, HIT, BEST, RAR, MP3, WAV) to source code, documents and archives.
+// Existing databases keep the patterns stored in their header.
 const char* const kDefaultPatterns[kNumPatterns] = {
     "*A*", "*B*", "*C*", "*D*", "*E*", "*F*", "*G*", "*H*", "*I*", "*J*", "*K*", "*L*", "*M*",
     "*N*", "*O*", "*P*", "*Q*", "*R*", "*S*", "*T*", "*U*", "*V*", "*W*", "*X*", "*Y*", "*Z*",
     "*\xC4*", "*\xD6*", "*\xDC*", "*1*", "*2*", "*3*", "*4*", "*5*", "*6*", "*7*", "*8*", "*9*",
-    "*0*", "*.*", "*.JP*G", "*.BMP", "*.TXT", "*.EXE", "*SE*", "*RU*", "*MIX*", "*HIT*", "*BEST*",
-    "*.ZIP", "*.RAR", "*", "*", "*", "*MP3*", "*WAV*", "*<*>*", "*OU*", "*EA*", "*SH*", "*", "*",
+    "*0*", "*.*", "*.JP*G", "*.BMP", "*.TXT", "*.EXE", "*SE*", "*.PDF", "*.CPP", "*.H", "*.PY",
+    "*.ZIP", "*.GZ", "*", "*", "*", "*.DOC*", "*.JS", "*<*>*", "*OU*", "*EA*", "*SH*", "*", "*",
     "*", "*"};
 
 // Byte-wise glob (no UTF-8 awareness): the original index patterns work on raw code page bytes.
@@ -179,6 +182,14 @@ void Database::load(const std::string& path, Charset cs) {
     }
     closeChainTo(0, static_cast<uint32_t>(count));
 
+    // Size trailers: records follow each other without gaps in files written by the original
+    // program, so 4 or more spare bytes after a record's name hold the high half of its size.
+    for (uint32_t i = 0; i < count; ++i) {
+        const size_t recEnd = static_cast<size_t>(ids[i]) + 8 + 2 * (static_cast<size_t>(nodes[i].rawLen) + 1);
+        const size_t next = i + 1 < count ? ids[i + 1] : hdr;
+        if (next >= recEnd + 4) nodes[i].size |= static_cast<uint64_t>(rd32(d, n, recEnd)) << 32;
+    }
+
     std::vector<Medium> mediums;
     for (uint32_t i = 0; i < count; ++i)
         if (nodes[i].parent == kNoEntry) mediums.push_back({i, Charset::Cp1252, false});
@@ -298,11 +309,10 @@ Charset Database::preferredWriteCharset() const {
     return isLegacy(dom) ? dom : Charset::Utf8;
 }
 
-void Database::generatePatterns(std::string_view upperRawName, uint32_t& p1, uint32_t& p2) const {
+void Database::generatePatterns(const char* upperRawName, uint32_t& p1, uint32_t& p2) const {
     p1 = p2 = 0;
-    std::string z(upperRawName);
     for (size_t i = 0; i < kNumPatterns; ++i) {
-        if (!matchBytes(patterns_[i].c_str(), z.c_str())) continue;
+        if (!matchBytes(patterns_[i].c_str(), upperRawName)) continue;
         if (i < 32) p1 |= 1u << i;
         else p2 |= 1u << (i - 32);
     }
@@ -329,18 +339,34 @@ void Database::setPattern(size_t i, std::string_view utf8Pattern) {
     reindex();
 }
 
-void Database::reindex() {
-    for (uint32_t i = 0; i < nodes_.size(); ++i) {
-        Node& nd = nodes_[i];
-        if (nd.deleted) continue;  // stays deleted: its bits remain cleared
-        // upper-cased name as stored by the original program, right after the two u32 fields
-        uint32_t p1, p2;
-        generatePatterns(std::string_view(streamPtr(recordId(nd) + 8), nd.rawLen), p1, p2);
-        bits_[i] = p1 | static_cast<uint64_t>(p2) << 32;
+void Database::reindex(unsigned threads, size_t minPerThread) {
+    // Every record is independent and writes only its own slot of bits_, so the range is cut
+    // into contiguous chunks, one per thread. The upper-cased names are read straight from the
+    // stream, where they are stored NUL terminated.
+    auto work = [this](size_t from, size_t to) {
+        for (size_t i = from; i < to; ++i) {
+            const Node& nd = nodes_[i];
+            if (nd.deleted) continue;  // stays deleted: its bits remain cleared
+            uint32_t p1, p2;
+            generatePatterns(streamPtr(recordId(nd) + 8), p1, p2);
+            bits_[i] = p1 | static_cast<uint64_t>(p2) << 32;
+        }
+    };
+    const size_t total = nodes_.size();
+    unsigned want = threads ? threads : std::max(1u, std::thread::hardware_concurrency());
+    unsigned n = static_cast<unsigned>(std::min<size_t>(want, std::max<size_t>(1, total / std::max<size_t>(1, minPerThread))));
+    if (n <= 1) {
+        work(0, total);
+        return;
     }
+    std::vector<std::thread> pool;
+    const size_t chunk = (total + n - 1) / n;
+    for (unsigned t = 1; t < n; ++t) pool.emplace_back(work, std::min(total, t * chunk), std::min(total, (t + 1) * chunk));
+    work(0, std::min(total, chunk));
+    for (std::thread& th : pool) th.join();
 }
 
-uint32_t Database::addEntry(std::string_view utf8Name, uint32_t size, uint32_t parent, size_t* lossy) {
+uint32_t Database::addEntry(std::string_view utf8Name, uint64_t size, uint32_t parent, size_t* lossy) {
     if (parent != kNoEntry && (parent >= nodes_.size() || nodes_[parent].subtreeEnd != nodes_.size()))
         fail("addEntry: parent must belong to the most recently added subtree");
     const uint32_t idx = static_cast<uint32_t>(nodes_.size());
@@ -355,15 +381,16 @@ uint32_t Database::addEntry(std::string_view utf8Name, uint32_t size, uint32_t p
     const uint32_t id = static_cast<uint32_t>(streamSize());
     {
         std::string rec;
-        put32(rec, size);
+        put32(rec, static_cast<uint32_t>(size));  // low half, exactly what the original stores
         put32(rec, nd.rawLen);
         rec += up; rec.push_back('\0');
         rec += raw; rec.push_back('\0');
+        if (size >> 32) put32(rec, static_cast<uint32_t>(size >> 32));  // trailer, ignored by the original
         tail_.insert(tail_.end(), rec.begin(), rec.end());
     }
     nd.rawOff = id + 8 + nd.rawLen + 1;
     uint32_t p1, p2;
-    generatePatterns(up, p1, p2);
+    generatePatterns(up.c_str(), p1, p2);
     bits_.push_back(p1 | static_cast<uint64_t>(p2) << 32);
     nd.name = std::string(utf8Name);
     nd.folded = foldCase(nd.name);

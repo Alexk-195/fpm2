@@ -182,22 +182,48 @@ void Model::addSource(const std::string& dir, const std::string& label) {
     if (dbPath.empty()) { status = "No database file to save to"; return; }
     ScanOptions so;
     so.label = label;
-    so.progress = [this](size_t n, const std::string& d) {
-        status = "Scanning... " + std::to_string(n) + " records  " + d;
-        if (refresh) refresh();
-        return true;
-    };
+    so.saveTo = dbPath;
+    so.discardOnCancel = true;
     try {
-        size_t before = db->size();
-        ScanResult r = scanDirectory(*db, dir, so);
-        db->save(dbPath);
-        uint32_t medium = static_cast<uint32_t>(before);
-        openFolder(kNoEntry, medium);
+        job = std::make_unique<ScanJob>(*db, dir, so);
+        scanLabel = dir;
+        scanProgress = job->progress();
+    } catch (const std::exception& e) {
+        status = std::string("Error: ") + e.what();
+    }
+}
+
+void Model::cancelScan() {
+    if (job) {
+        job->cancel();
+        status = "Cancelling...";
+    }
+}
+
+void Model::poll() {
+    if (!job) return;
+    scanProgress = job->progress();
+    if (!job->finished()) return;
+    uint32_t first = job->firstEntry();
+    std::string error;
+    ScanResult r;
+    try {
+        r = job->wait();
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    job.reset();  // the writer thread is gone: the database is ours again
+    if (!error.empty()) {
+        status = "Error: " + error;
+        openFolder(folder);
+    } else if (r.aborted) {
+        status = "Scan cancelled, nothing was added";
+        openFolder(folder);
+    } else {
+        openFolder(kNoEntry, first);
         status = "Added " + std::to_string(r.added) + " records, saved to " + dbPath;
         if (r.fellBackToUtf8) status += "  (stored as UTF-8: names did not fit the old code page)";
         if (r.unreadable) status += "  (" + std::to_string(r.unreadable) + " unreadable dirs)";
-    } catch (const std::exception& e) {
-        status = std::string("Error: ") + e.what();
     }
 }
 
@@ -250,6 +276,10 @@ void Model::handlePromptKey(const Key& k) {
 }
 
 void Model::handleKey(const Key& k) {
+    if (job) {  // while a source is being added only cancelling is possible
+        if (k.type == KeyType::Escape || (k.type == KeyType::Char && (k.cp == 'q' || k.cp == 'Q' || k.cp == 3))) cancelScan();
+        return;
+    }
     if (prompt != Prompt::None) { handlePromptKey(k); return; }
     if (helpVisible) { helpVisible = false; return; }
     status.clear();
@@ -331,10 +361,38 @@ std::vector<std::string> helpLines() {
 
 }  // namespace
 
+namespace {
+
+// Progress screen shown while a ScanJob owns the database: reads nothing from it.
+std::vector<std::string> renderScanning(const Model& m, size_t W, int height) {
+    const ScanProgress& p = m.scanProgress;
+    std::vector<std::string> body;
+    char buf[160];
+    body.push_back("");
+    body.push_back("  Adding source: " + m.scanLabel);
+    body.push_back("");
+    body.push_back("  Reading:  " + p.dir);
+    std::snprintf(buf, sizeof buf, "  Found %zu entries, added %zu to the database   %.1f s   %.0f entries/s",
+                  p.found, p.added, p.seconds, p.seconds > 0 ? static_cast<double>(p.added) / p.seconds : 0.0);
+    body.push_back(buf);
+    if (!p.note.empty()) body.push_back("  " + p.note);
+    std::vector<std::string> out;
+    out.push_back(std::string(kInverse) + fit(" FPM2 | " + std::filesystem::path(m.dbPath).filename().string() + " | adding a source", W) + kReset);
+    for (int i = 1; i < height - 1; ++i) {
+        size_t k = static_cast<size_t>(i - 1);
+        out.push_back(fit(k < body.size() ? body[k] : "", W, k == 3));
+    }
+    out.push_back(std::string(kInverse) + fit(m.status.empty() ? "Esc = cancel (nothing is added)" : m.status, W) + kReset);
+    return out;
+}
+
+}  // namespace
+
 std::vector<std::string> renderFrame(Model& m, int width, int height) {
     width = std::max(width, 20);
     height = std::max(height, 6);
     const size_t W = static_cast<size_t>(width);
+    if (m.scanning()) return renderScanning(m, W, height);
     const Database& db = *m.db;
     m.pageRows = height - 5;
     m.scrollIntoView();
@@ -443,19 +501,22 @@ void runTui(Database& db, const std::string& dbPath) {
             frame += "\x1b[" + std::to_string(i + 1) + ";1H" + lines[i];
         term.write(frame);
     };
-    m.refresh = draw;
 
     int lastRows = 0, lastCols = 0;
     draw();
     while (!m.quit) {
+        // Waiting for a key doubles as the refresh timer: a running scan is redrawn about
+        // every 200 ms, independent of how fast the scan itself goes.
         Key k = term.readKey(200);
         int rows, cols;
         term.size(rows, cols);
         bool resized = rows != lastRows || cols != lastCols;
         lastRows = rows;
         lastCols = cols;
-        if (k.type == KeyType::None && !resized) continue;
+        bool wasScanning = m.scanning();
         if (k.type != KeyType::None) m.handleKey(k);
+        m.poll();
+        if (k.type == KeyType::None && !resized && !wasScanning) continue;
         draw();
     }
 }

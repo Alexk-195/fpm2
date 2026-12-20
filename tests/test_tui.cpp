@@ -1,5 +1,7 @@
 // @file_purpose Unit tests for key decoding, the UI model (navigation, search, prompts, adding sources) and frame rendering.
 #include <algorithm>
+#include <chrono>
+#include <thread>
 
 #include "check.h"
 #include "term.h"
@@ -41,6 +43,14 @@ size_t columns(const std::string& s) {
     size_t n = 0;
     for (unsigned char c : s) n += (c & 0xC0) != 0x80;
     return n;
+}
+
+// Waits for a background scan started by the model to finish and lets the model collect it.
+void waitForScan(fpm::Model& m) {
+    for (int i = 0; i < 4000 && m.scanning(); ++i) {
+        m.poll();
+        if (m.scanning()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
 }
 
 struct Fixture {
@@ -218,6 +228,7 @@ TEST(model_add_source_saves_database) {
     CHECK(f.m.prompt == fpm::Model::Prompt::AddLabel);
     f.keys("Fresh");
     f.press(KeyType::Enter);
+    waitForScan(f.m);
     CHECK(f.db.size() == before + 2);
     CHECK(f.m.status.find("Added 2 records") == 0);
     CHECK(f.m.folder == fpm::kNoEntry && f.db.name(f.m.selected()) == "Fresh");

@@ -60,7 +60,8 @@ number, `a` add a source, `P` show/edit the index patterns, `c` cycle the charac
   (misfits become `?` and are reported).
 * Files are memory-mapped, not read into RAM. Files that are structurally inconsistent
   (unknown parent ids, records not stored depth-first) are rejected with a message.
-* Sizes are 32-bit, like the original. Empty directories look like files (the format has no
+* Sizes are 64-bit: files of 4 GiB and more carry the high half in a 4-byte trailer that the
+  original program ignores (it shows the size modulo 4 GiB). Empty directories look like files (the format has no
   directory flag; a directory is a record with children).
 * Search runs on all cores (`--threads N` to override).
 

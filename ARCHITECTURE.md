@@ -15,7 +15,7 @@ through two front ends: a full-screen text UI and a command line.
 | `src/charset.*` | Legacy code pages (Windows-1251/1252, Latin-1) to/from UTF-8, case folding, charset auto-detection, upper-casing of raw bytes the way the old index expects. |
 | `src/mapped_file.*` | `MappedFile`: read-only mmap / `MapViewOfFile` view of a file, with a read-into-memory fallback. |
 | `src/fpm_db.*` | `Database`: parse and write the file format, tree queries, wildcard search (multi-threaded), appending records, index patterns. |
-| `src/scan.*` | `scanDirectory`: walks a directory with `std::filesystem` and appends it to a `Database` as a new medium. |
+| `src/scan.*` | `ScanJob`: adds a directory tree to a `Database` as a new medium using two threads (file walker + database writer); `scanDirectory` is the blocking wrapper. |
 | `src/term.*` | `KeyDecoder` (pure byte-stream → key decoder) and `Terminal` (raw mode, size, alternate screen; POSIX termios or Windows console in VT mode). |
 | `src/tui.*` | `Model` (all UI state and key handling, no I/O) and `renderFrame` (model → lines of text). `runTui` is the only part that touches the terminal. |
 | `src/main.cpp` | Argument parsing, command dispatch (`tui`, `info`, `ls`, `find`, `dump`, `add`), offer to create a missing database. |
@@ -39,10 +39,11 @@ All integers are little-endian `uint32` (the original was an x86 Windows program
 
 String record (its offset in the stream is the record's ID):
 
-    u32 size            file size in bytes, 0 for directories (32-bit, like the original)
+    u32 size            low 32 bits of the file size in bytes, 0 for directories
     u32 len             length of the name without NUL
     char upper[len+1]   upper-cased name, NUL terminated   (what the old program matched against)
     char name[len+1]    name as scanned, NUL terminated
+    [u32 sizeHigh]      version 5: only for files of 4 GiB or more (see below)
 
 Index table: a 20-byte header (`firstRecord`=20, entries per record=5, `firstFree`, total memory,
 `lastFree`, all as byte offsets from the table start) followed by 20-byte index records:
@@ -52,6 +53,13 @@ Index table: a 20-byte header (`firstRecord`=20, entries per record=5, `firstFre
 * Records are in depth-first order and a parent's ID is always smaller than its children's, so a
   record's subtree is a contiguous range. The reader derives `subtreeEnd` from depth; browsing,
   scoped search and "include children" all rely on this.
+* **64-bit sizes.** The original reads a record by its index offset (`size, len, upper, name`) and
+  never looks past the name, so extra bytes after the name's NUL are invisible to it. FPM2 puts
+  the high 32 bits of a size of 4 GiB or more there; the low half stays in the normal field, so
+  the original shows the size modulo 4 GiB instead of failing. The reader recognises a trailer by
+  the gap to the next record (or to the header block): the original writes records back to back,
+  so a gap of 4 or more bytes can only be a trailer. When the original re-saves a file it copies
+  the string stream unchanged, so trailers survive (it writes version 4 into the header again).
 * There is no directory flag: an entry is a directory iff it has children.
 * `pattern1/2` are index acceleration bits: bit *i* is set if the upper-cased name matches
   pattern *i* of the 64 header patterns. Versions 4 and 5 store them complemented; version 3 stores
@@ -91,7 +99,7 @@ Windows-1252, because Cyrillic words come in runs; this fixes Western names such
 "Einführung" in a mostly Russian medium. This is a heuristic; `--charset` overrides it.
 
 **Index patterns.** `setPattern` stores a pattern upper-cased in the database code page and
-calls `reindex`, which recomputes the bits of every live record from the stored upper-case names
+calls `reindex`, which (spread over all cores; 4.4M records in about 1 s) recomputes the bits of every live record from the stored upper-case names
 (deleted records keep cleared bits). Pattern 63 must stay `*`: it guarantees every live record
 has a bit set, since "no bits" means deleted. Search itself does not use the bits; they are
 maintained for the original program.
@@ -120,6 +128,18 @@ entries are computed with the database's own 64 patterns (kept from the loaded f
 upper-cased raw bytes, matching what the old program would have written; a test compares them
 with a file produced by the original program.
 
+**Adding sources is a two-thread pipeline.** `ScanJob` runs a walker thread that reads directories
+and file sizes (sorted by name, symlinks recorded as plain files) and emits depth-first events
+`Enter(dir) / File(name, size) / Leave` in batches of 512 into a bounded queue; the job's own thread
+consumes them and calls `Database::addEntry` (code page encoding, pattern bits, name decoding), keeping
+the stack of open directories itself, so the walker never needs database indices. The bounded queue
+limits memory when the writer is slower. Disk/syscall time and index-building time overlap
+(`/usr`, 700k entries: 4.5 s sequential, 2.4 s pipelined). While a job runs, the writer thread owns the
+`Database`: nobody else may read it. Cancelling closes the queue to wake the walker; a failure on
+either side is rethrown from `wait()`. The UI thread only reads `ScanProgress` snapshots (atomic
+counters plus the current directory). The job also saves the database when it is done
+(`ScanOptions::saveTo`), so the UI never blocks on a large file.
+
 **Writing charsets.** Detection per medium: runs of high letters mean cp1251, isolated accents
 cp1252, overwhelmingly valid multibyte text UTF-8. A new database stores UTF-8. Adding to an
 existing one first tries the database's dominant legacy code page (so the Windows program can
@@ -138,8 +158,10 @@ cursor positioning, polls the key with a 200 ms timeout and redraws on key or re
 `Model::Mode::Patterns` lists the 64 index patterns with their hit counts (`P`); Enter opens an
 edit prompt, and a change is applied, the index rebuilt and the file saved at once.
 
-Adding a source from the UI runs the scan on the UI thread; `Model::refresh` lets the progress
-callback redraw so the screen shows a live record count. The database is saved right after.
+Adding a source from the UI starts a `ScanJob` in the background. While it runs, `renderFrame` draws
+a progress screen from the last snapshot (it does not read the database), the key loop's 200 ms timeout
+doubles as the refresh timer, and Esc cancels (the partial medium is discarded and nothing is saved).
+`Model::poll` collects the finished job and reopens the new medium.
 
 `KeyDecoder` is a small state machine fed byte by byte: UTF-8 sequences, `ESC [ …` / `ESC O …`
 sequences, Alt+key (`ESC x`), and a lone `ESC` that only becomes the Escape key after an idle
@@ -166,7 +188,7 @@ backend in `term.cpp` is written to the Win32 API but has not been compiled or r
 
 ## Limits and known gaps
 
-* 32-bit sizes (a 5 GB file is stored as 4 GB - 1).
+* Offsets in the file are 32-bit, so the string stream is limited to 4 GiB.
 * Empty directories are indistinguishable from files.
 * Records cannot be deleted or edited from FPM2 (patterns can); deleted records from old files are honoured.
 * Format versions below 3 and above 5 are rejected. Version 5 has the layout of version 4; the

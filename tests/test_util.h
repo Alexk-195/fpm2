@@ -10,7 +10,7 @@
 
 namespace testutil {
 
-struct Rec { std::string name; uint32_t size; int parent; bool deleted; };  // parent = index or -1
+struct Rec { std::string name; uint32_t size; int parent; bool deleted; uint32_t sizeHigh = 0; };  // parent = index or -1
 
 inline std::string tempDir() {
     const char* t = std::getenv("TMPDIR");
@@ -37,6 +37,7 @@ inline std::string buildDb(const std::vector<Rec>& recs, uint8_t version = 4) {
         put32(out, static_cast<uint32_t>(r.name.size()));
         out += up; out.push_back(0);
         out += r.name; out.push_back(0);
+        if (r.sizeHigh) put32(out, r.sizeHigh);  // 64-bit size trailer (version 5)
     }
     uint32_t hdr = static_cast<uint32_t>(out.size());
     std::memcpy(&out[0], &hdr, 4);
