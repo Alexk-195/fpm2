@@ -1,0 +1,377 @@
+// @file_purpose Implements the text UI model, the frame renderer and the interactive terminal loop.
+#include "tui.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <stdexcept>
+
+#include "scan.h"
+
+namespace fpm {
+
+namespace {
+
+constexpr const char* kReset = "\x1b[0m";
+constexpr const char* kInverse = "\x1b[7m";
+constexpr const char* kDirStyle = "\x1b[1;36m";
+constexpr const char* kDimStyle = "\x1b[2m";
+
+size_t cpCount(const std::string& s) {
+    size_t n = 0;
+    for (unsigned char c : s) n += (c & 0xC0) != 0x80;
+    return n;
+}
+
+// Fits `s` into exactly `width` columns (1 column per code point). `keepTail` truncates at the
+// front instead (paths are most informative at their end).
+std::string fit(const std::string& s, size_t width, bool keepTail = false) {
+    size_t n = cpCount(s);
+    if (n <= width) return s + std::string(width - n, ' ');
+    if (width == 0) return "";
+    size_t keep = width - 1, skip = keepTail ? n - keep : 0, seen = 0;
+    std::string out = keepTail ? "\xE2\x80\xA6" : "";
+    for (size_t i = 0; i < s.size();) {
+        size_t start = i;
+        nextCodepoint(s, i);
+        if (seen >= skip && seen < skip + keep) out.append(s, start, i - start);
+        ++seen;
+    }
+    if (!keepTail) out += "\xE2\x80\xA6";
+    return out;
+}
+
+std::string padLeft(const std::string& s, size_t width) {
+    size_t n = cpCount(s);
+    return n >= width ? s : std::string(width - n, ' ') + s;
+}
+
+void popCodepoint(std::string& s) {
+    while (!s.empty() && (static_cast<unsigned char>(s.back()) & 0xC0) == 0x80) s.pop_back();
+    if (!s.empty()) s.pop_back();
+}
+
+const Charset kCharsetCycle[] = {Charset::Auto, Charset::Cp1251, Charset::Cp1252, Charset::Latin1, Charset::Utf8};
+
+}  // namespace
+
+std::string humanSize(uint64_t b) {
+    static const char* units[] = {"B", "KB", "MB", "GB", "TB"};
+    double v = static_cast<double>(b);
+    int u = 0;
+    while (v >= 1024 && u < 4) { v /= 1024; ++u; }
+    char buf[32];
+    if (u == 0) std::snprintf(buf, sizeof buf, "%llu B", static_cast<unsigned long long>(b));
+    else std::snprintf(buf, sizeof buf, "%.1f %s", v, units[u]);
+    return buf;
+}
+
+// ------------------------------------------------------------------ Model
+
+void Model::scrollIntoView() {
+    if (rows.empty()) { top = cursor = 0; return; }
+    cursor = std::min(cursor, rows.size() - 1);
+    size_t page = static_cast<size_t>(std::max(1, pageRows));
+    if (cursor < top) top = cursor;
+    if (cursor >= top + page) top = cursor + 1 - page;
+}
+
+void Model::openFolder(uint32_t f, uint32_t select) {
+    mode = Mode::Browse;
+    folder = f;
+    rows = db->children(f);
+    cursor = top = 0;
+    if (select != kNoEntry) {
+        auto it = std::find(rows.begin(), rows.end(), select);
+        if (it != rows.end()) cursor = static_cast<size_t>(it - rows.begin());
+    }
+    scrollIntoView();
+}
+
+void Model::runSearch(const std::string& pattern) {
+    if (pattern.empty()) { leaveResults(); return; }
+    SearchOptions o;
+    o.pattern = pattern;
+    o.includeChildren = includeChildren;
+    if (scopeToFolder && folder != kNoEntry) o.scope = folder;
+    SearchResult r = db->search(o);
+    query = pattern;
+    lastHits = r.hits.size();
+    lastSearchMs = r.millis;
+    rows = std::move(r.hits);
+    mode = Mode::Results;
+    cursor = top = 0;
+    status.clear();
+    scrollIntoView();
+}
+
+void Model::leaveResults() {
+    if (mode == Mode::Results) openFolder(folder);
+}
+
+void Model::goUp() {
+    if (mode == Mode::Results) leaveResults();
+    else if (folder != kNoEntry) openFolder(db->parent(folder), folder);
+}
+
+void Model::activate() {
+    uint32_t sel = selected();
+    if (sel == kNoEntry) return;
+    if (db->isDir(sel)) openFolder(sel);
+    else if (mode == Mode::Results) openFolder(db->parent(sel), sel);
+}
+
+void Model::gotoRecord(uint32_t nr) {
+    if (nr < 1 || nr > db->size() || db->deleted(nr - 1)) {
+        status = "No such record: " + std::to_string(nr);
+        return;
+    }
+    openFolder(db->parent(nr - 1), nr - 1);
+}
+
+void Model::cycleCharset() {
+    // Cycle by what the user requested last, not by what auto-detection picked.
+    static size_t idx = 0;
+    idx = (idx + 1) % (sizeof kCharsetCycle / sizeof *kCharsetCycle);
+    db->setCharset(kCharsetCycle[idx]);
+    status = std::string("Charset: ") + charsetName(kCharsetCycle[idx]);
+    if (kCharsetCycle[idx] == Charset::Auto) status += std::string(" -> ") + charsetName(db->charset());
+}
+
+void Model::move(long delta) {
+    if (rows.empty()) return;
+    long c = static_cast<long>(cursor) + delta;
+    c = std::max(0L, std::min(c, static_cast<long>(rows.size()) - 1));
+    cursor = static_cast<size_t>(c);
+    scrollIntoView();
+}
+
+void Model::addSource(const std::string& dir, const std::string& label) {
+    if (dbPath.empty()) { status = "No database file to save to"; return; }
+    ScanOptions so;
+    so.label = label;
+    so.progress = [this](size_t n, const std::string& d) {
+        status = "Scanning... " + std::to_string(n) + " records  " + d;
+        if (refresh) refresh();
+        return true;
+    };
+    try {
+        size_t before = db->size();
+        ScanResult r = scanDirectory(*db, dir, so);
+        db->save(dbPath);
+        uint32_t medium = static_cast<uint32_t>(before);
+        openFolder(kNoEntry, medium);
+        status = "Added " + std::to_string(r.added) + " records, saved to " + dbPath;
+        if (r.unreadable) status += "  (" + std::to_string(r.unreadable) + " unreadable dirs)";
+        if (r.lossy) status += "  (" + std::to_string(r.lossy) + " chars replaced by '?', try UTF-8 storage)";
+    } catch (const std::exception& e) {
+        status = std::string("Error: ") + e.what();
+    }
+}
+
+void Model::submitPrompt() {
+    std::string text = input;
+    Prompt p = prompt;
+    prompt = Prompt::None;
+    input.clear();
+    switch (p) {
+        case Prompt::Search: runSearch(text); break;
+        case Prompt::Goto:
+            if (!text.empty()) gotoRecord(static_cast<uint32_t>(std::strtoul(text.c_str(), nullptr, 10)));
+            break;
+        case Prompt::AddDir:
+            if (text.empty()) break;
+            pendingDir = text;
+            prompt = Prompt::AddLabel;
+            break;
+        case Prompt::AddLabel: addSource(pendingDir, text); break;
+        case Prompt::None: break;
+    }
+}
+
+void Model::handlePromptKey(const Key& k) {
+    switch (k.type) {
+        case KeyType::Enter: submitPrompt(); break;
+        case KeyType::Escape: prompt = Prompt::None; input.clear(); break;
+        case KeyType::Backspace: popCodepoint(input); break;
+        case KeyType::Char:
+            if (k.cp == 21) input.clear();  // Ctrl-U
+            else if (k.cp == 3) { prompt = Prompt::None; input.clear(); }
+            else if (k.cp >= 32) appendUtf8(input, k.cp);
+            break;
+        default: break;
+    }
+}
+
+void Model::handleKey(const Key& k) {
+    if (prompt != Prompt::None) { handlePromptKey(k); return; }
+    if (helpVisible) { helpVisible = false; return; }
+    status.clear();
+    switch (k.type) {
+        case KeyType::Up: move(-1); break;
+        case KeyType::Down: move(1); break;
+        case KeyType::PageUp: move(-std::max(1, pageRows - 1)); break;
+        case KeyType::PageDown: move(std::max(1, pageRows - 1)); break;
+        case KeyType::Home: move(-static_cast<long>(rows.size())); break;
+        case KeyType::End: move(static_cast<long>(rows.size())); break;
+        case KeyType::Enter:
+        case KeyType::Right: activate(); break;
+        case KeyType::Left:
+        case KeyType::Backspace: goUp(); break;
+        case KeyType::Escape: leaveResults(); break;
+        case KeyType::Char:
+            switch (k.cp) {
+                case 'q': case 'Q': case 3: quit = true; break;
+                case '/': prompt = Prompt::Search; input.clear(); break;
+                case 'g': prompt = Prompt::Goto; input.clear(); break;
+                case 'a': prompt = Prompt::AddDir; input.clear(); break;
+                case 'c': cycleCharset(); break;
+                case 'f': scopeToFolder = !scopeToFolder; status = scopeToFolder ? "Search scope: current folder" : "Search scope: whole database"; break;
+                case 'i': includeChildren = !includeChildren; status = includeChildren ? "Matching folders list their contents" : "Only matching entries are listed"; break;
+                case 'p': showFullPath = !showFullPath; break;
+                case 'j': move(1); break;
+                case 'k': move(-1); break;
+                case '?': case 'h': helpVisible = true; break;
+                default: break;
+            }
+            break;
+        default: break;
+    }
+}
+
+// --------------------------------------------------------------- rendering
+
+namespace {
+
+std::string sizeColumn(const Database& db, uint32_t i) {
+    if (db.isDir(i)) return std::to_string(db.childCount(i)) + " items";
+    return humanSize(db.fileSize(i));
+}
+
+std::vector<std::string> helpLines() {
+    return {
+        "  Navigation",
+        "    Up/Down  PgUp/PgDn  Home/End   move        Enter/Right  open folder",
+        "    Left/Backspace  parent folder              Esc  leave search results",
+        "  Search",
+        "    /   search (* any run, ? one char; no wildcard = substring, case-insensitive)",
+        "    f   toggle: search only below the current folder",
+        "    i   toggle: a matching folder also lists its contents",
+        "    p   toggle: full path / name only in results",
+        "    g   go to record number",
+        "  Database",
+        "    a   add a source: scan a directory into this database (saved immediately)",
+        "    c   cycle character set of stored names (Auto, 1251, 1252, Latin-1, UTF-8)",
+        "  q   quit        ?   this help (any key closes it)",
+    };
+}
+
+}  // namespace
+
+std::vector<std::string> renderFrame(Model& m, int width, int height) {
+    width = std::max(width, 20);
+    height = std::max(height, 6);
+    const size_t W = static_cast<size_t>(width);
+    const Database& db = *m.db;
+    m.pageRows = height - 4;
+    m.scrollIntoView();
+
+    std::vector<std::string> out;
+    std::string file = std::filesystem::path(db.path()).filename().string();
+    std::string head = " FPM2 | " + file + " | v" + std::to_string(db.formatVersion()) + " | " +
+                       std::to_string(db.liveCount()) + " records | " + charsetName(db.charset());
+    out.push_back(std::string(kInverse) + fit(head, W) + kReset);
+
+    std::string loc;
+    if (m.mode == Model::Mode::Results) {
+        char ms[32];
+        std::snprintf(ms, sizeof ms, "%.1f", m.lastSearchMs);
+        loc = "Search \"" + m.query + "\": " + std::to_string(m.lastHits) + " hits in " + ms + " ms  [" +
+              (m.scopeToFolder && m.folder != kNoEntry ? "below " + db.fullPath(m.folder) : std::string("whole database")) +
+              "]  Esc = back";
+    } else {
+        loc = "Location: " + (m.folder == kNoEntry ? std::string("(all media)") : db.fullPath(m.folder));
+    }
+    out.push_back(fit(loc, W, m.mode == Model::Mode::Browse));
+
+    const size_t listRows = static_cast<size_t>(m.pageRows);
+    if (m.helpVisible) {
+        std::vector<std::string> help = helpLines();
+        for (size_t r = 0; r < listRows; ++r) out.push_back(fit(r < help.size() ? help[r] : "", W));
+    } else {
+        const size_t sizeW = 11;
+        for (size_t r = 0; r < listRows; ++r) {
+            size_t idx = m.top + r;
+            if (idx >= m.rows.size()) {
+                out.push_back(fit(r == 0 && m.rows.empty() ? (m.mode == Model::Mode::Results ? "  (no matches)" : "  (empty - press 'a' to add a source)") : "", W));
+                continue;
+            }
+            uint32_t e = m.rows[idx];
+            std::string num = padLeft(std::to_string(db.number(e)), 7);
+            bool full = m.mode == Model::Mode::Results && m.showFullPath;
+            std::string name = full ? db.fullPath(e) : db.name(e);
+            if (db.isDir(e) && !full) name += "/";
+            size_t nameW = W > 12 + sizeW ? W - 12 - sizeW : 8;
+            std::string line = " " + num + "  " + fit(name, nameW, full) + " " + padLeft(sizeColumn(db, e), sizeW);
+            line = fit(line, W);
+            if (idx == m.cursor) out.push_back(std::string(kInverse) + line + kReset);
+            else if (db.isDir(e)) out.push_back(std::string(kDirStyle) + line + kReset);
+            else out.push_back(line);
+        }
+    }
+
+    std::string detail;
+    if (uint32_t sel = m.selected(); sel != kNoEntry) {
+        detail = "[" + std::to_string(db.number(sel)) + "] " + db.fullPath(sel);
+        if (db.isDir(sel)) detail += "  -  " + std::to_string(db.childCount(sel)) + " items, " + humanSize(db.subtreeBytes(sel));
+        else detail += "  -  " + std::to_string(db.fileSize(sel)) + " bytes";
+    }
+    out.push_back(std::string(kDimStyle) + fit(detail, W, true) + kReset);
+
+    std::string foot;
+    switch (m.prompt) {
+        case Model::Prompt::Search: foot = "Search: " + m.input + "_"; break;
+        case Model::Prompt::Goto: foot = "Go to record #: " + m.input + "_"; break;
+        case Model::Prompt::AddDir: foot = "Add source - directory to scan: " + m.input + "_"; break;
+        case Model::Prompt::AddLabel: foot = "Medium label (empty = folder name): " + m.input + "_"; break;
+        case Model::Prompt::None:
+            foot = m.status.empty() ? "/ search  Enter open  Bksp up  a add source  c charset  ? help  q quit" : m.status;
+    }
+    out.push_back(std::string(m.prompt != Model::Prompt::None ? kInverse : "") + fit(foot, W, m.prompt != Model::Prompt::None) + kReset);
+    return out;
+}
+
+void runTui(Database& db, const std::string& dbPath) {
+    Terminal term;
+    Model m;
+    m.db = &db;
+    m.dbPath = dbPath;
+    m.openFolder(kNoEntry);
+
+    auto draw = [&] {
+        int rows, cols;
+        term.size(rows, cols);
+        std::vector<std::string> lines = renderFrame(m, cols, rows);
+        std::string frame;
+        for (size_t i = 0; i < lines.size() && static_cast<int>(i) < rows; ++i)
+            frame += "\x1b[" + std::to_string(i + 1) + ";1H" + lines[i];
+        term.write(frame);
+    };
+    m.refresh = draw;
+
+    int lastRows = 0, lastCols = 0;
+    draw();
+    while (!m.quit) {
+        Key k = term.readKey(200);
+        int rows, cols;
+        term.size(rows, cols);
+        bool resized = rows != lastRows || cols != lastCols;
+        lastRows = rows;
+        lastCols = cols;
+        if (k.type == KeyType::None && !resized) continue;
+        if (k.type != KeyType::None) m.handleKey(k);
+        draw();
+    }
+}
+
+}  // namespace fpm

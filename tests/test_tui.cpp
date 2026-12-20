@@ -1,0 +1,313 @@
+// @file_purpose Unit tests for key decoding, the UI model (navigation, search, prompts, adding sources) and frame rendering.
+#include <algorithm>
+
+#include "check.h"
+#include "term.h"
+#include "test_util.h"
+#include "tui.h"
+
+using namespace testutil;
+using fpm::Key;
+using fpm::KeyType;
+
+namespace {
+
+std::vector<Key> decode(const std::string& bytes, bool flushAtEnd = true) {
+    fpm::KeyDecoder d;
+    std::vector<Key> keys;
+    Key k;
+    for (unsigned char b : bytes)
+        if (d.feed(b, k)) keys.push_back(k);
+    if (flushAtEnd && d.flush(k)) keys.push_back(k);
+    return keys;
+}
+
+Key ch(char c) { return Key{KeyType::Char, static_cast<uint32_t>(c)}; }
+
+// Plain text of a rendered line: ANSI sequences removed.
+std::string plain(const std::string& line) {
+    std::string out;
+    for (size_t i = 0; i < line.size(); ++i) {
+        if (line[i] == '\x1b') {
+            while (i < line.size() && !std::isalpha(static_cast<unsigned char>(line[i]))) ++i;
+        } else {
+            out += line[i];
+        }
+    }
+    return out;
+}
+
+size_t columns(const std::string& s) {
+    size_t n = 0;
+    for (unsigned char c : s) n += (c & 0xC0) != 0x80;
+    return n;
+}
+
+struct Fixture {
+    fpm::Database db;
+    fpm::Model m;
+    explicit Fixture(const std::string& dbFile = "") {
+        std::vector<Rec> recs = {
+            {"CD1", 0, -1, false},       {"Music", 0, 0, false},      {"Song.MP3", 100, 1, false},
+            {"Other.mp3", 7, 1, false},  {"readme.txt", 7, 0, false}, {"CD2", 0, -1, false},
+            {"song2.mp3", 200, 5, false}};
+        db.load(writeFile(tempPath("tui.fpm"), buildDb(recs)), fpm::Charset::Cp1252);
+        m.db = &db;
+        m.dbPath = dbFile.empty() ? tempPath("tui_add.fpm") : dbFile;
+        m.openFolder(fpm::kNoEntry);
+        m.pageRows = 5;
+    }
+    void keys(const std::string& s) { for (char c : s) m.handleKey(ch(c)); }
+    void press(KeyType t) { m.handleKey(Key{t, 0}); }
+};
+
+}  // namespace
+
+TEST(keydecoder_basic_keys) {
+    auto k = decode("\x1b[A\x1b[B\x1b[C\x1b[D");
+    CHECK(k.size() == 4 && k[0].type == KeyType::Up && k[1].type == KeyType::Down &&
+          k[2].type == KeyType::Right && k[3].type == KeyType::Left);
+    k = decode("\x1b[5~\x1b[6~\x1b[H\x1b[F\x1b[3~\x1b[1~\x1b[4~");
+    CHECK(k.size() == 7 && k[0].type == KeyType::PageUp && k[1].type == KeyType::PageDown &&
+          k[2].type == KeyType::Home && k[3].type == KeyType::End && k[4].type == KeyType::Delete &&
+          k[5].type == KeyType::Home && k[6].type == KeyType::End);
+    k = decode("\x1bOA\x1bOH");
+    CHECK(k.size() == 2 && k[0].type == KeyType::Up && k[1].type == KeyType::Home);
+    k = decode("\r\x7f\t");
+    CHECK(k.size() == 3 && k[0].type == KeyType::Enter && k[1].type == KeyType::Backspace && k[2].type == KeyType::Tab);
+}
+
+TEST(keydecoder_escape_and_text) {
+    auto k = decode("\x1b");  // lone ESC only becomes a key after the idle flush
+    CHECK(k.size() == 1 && k[0].type == KeyType::Escape);
+    CHECK(decode("\x1b", false).empty());
+    k = decode("\x1b[A\x1b");
+    CHECK(k.size() == 2 && k[1].type == KeyType::Escape);
+    k = decode("a\xD1\x8F\xE2\x82\xAC");  // a, Cyrillic ya, euro sign
+    CHECK(k.size() == 3 && k[0].cp == 'a' && k[1].cp == 0x44F && k[2].cp == 0x20AC);
+    k = decode("\x1bx");  // Alt+x arrives as ESC x: the key itself is kept
+    CHECK(k.size() == 1 && k[0].type == KeyType::Char && k[0].cp == 'x');
+    k = decode("\x1b[99;5Zq");  // unknown CSI sequences are swallowed whole
+    CHECK(k.size() == 1 && k[0].cp == 'q');
+}
+
+TEST(model_browse_navigation) {
+    Fixture f;
+    CHECK(f.m.rows == (std::vector<uint32_t>{0, 5}));  // media list
+    f.press(KeyType::Down);
+    CHECK(f.m.selected() == 5);
+    f.press(KeyType::Down);  // clamps at the end
+    CHECK(f.m.selected() == 5);
+    f.press(KeyType::Up);
+    f.press(KeyType::Enter);  // open CD1
+    CHECK(f.m.folder == 0 && f.m.rows == (std::vector<uint32_t>{1, 4}));
+    f.press(KeyType::Right);  // open Music
+    CHECK(f.m.folder == 1 && f.m.rows == (std::vector<uint32_t>{2, 3}));
+    f.press(KeyType::Backspace);
+    CHECK(f.m.folder == 0 && f.m.selected() == 1);  // cursor returns to the folder we left
+    f.press(KeyType::Left);
+    CHECK(f.m.folder == fpm::kNoEntry && f.m.selected() == 0);
+    f.press(KeyType::Left);  // already at the top: nothing happens
+    CHECK(f.m.folder == fpm::kNoEntry);
+    f.press(KeyType::End);
+    CHECK(f.m.selected() == 5);
+    f.press(KeyType::Home);
+    CHECK(f.m.selected() == 0);
+}
+
+TEST(model_scrolling_keeps_cursor_visible) {
+    fpm::Database db;
+    std::vector<Rec> recs = {{"M", 0, -1, false}};
+    for (int i = 0; i < 50; ++i) recs.push_back({"f" + std::to_string(i), 1, 0, false});
+    db.load(writeFile(tempPath("scroll.fpm"), buildDb(recs)), fpm::Charset::Cp1252);
+    fpm::Model m;
+    m.db = &db;
+    m.openFolder(0);
+    m.pageRows = 10;
+    for (int i = 0; i < 25; ++i) m.handleKey(Key{KeyType::Down, 0});
+    CHECK(m.cursor == 25 && m.cursor >= m.top && m.cursor < m.top + 10);
+    m.handleKey(Key{KeyType::PageDown, 0});
+    CHECK(m.cursor == 34 && m.cursor < m.top + 10);
+    m.handleKey(Key{KeyType::End, 0});
+    CHECK(m.cursor == 49 && m.top == 40);
+    m.handleKey(Key{KeyType::Home, 0});
+    CHECK(m.cursor == 0 && m.top == 0);
+}
+
+TEST(model_search_flow) {
+    Fixture f;
+    f.keys("/mp3");
+    CHECK(f.m.prompt == fpm::Model::Prompt::Search && f.m.input == "mp3");
+    f.press(KeyType::Enter);
+    CHECK(f.m.mode == fpm::Model::Mode::Results);
+    CHECK(f.m.rows == (std::vector<uint32_t>{2, 3, 6}) && f.m.lastHits == 3);
+    f.press(KeyType::Down);  // select Other.mp3
+    f.press(KeyType::Enter);  // jump to its folder with it selected
+    CHECK(f.m.mode == fpm::Model::Mode::Browse && f.m.folder == 1 && f.m.selected() == 3);
+
+    f.keys("/music");  // searching for a folder name; Enter opens the folder itself
+    f.press(KeyType::Enter);
+    CHECK(f.m.rows == (std::vector<uint32_t>{1}));
+    f.press(KeyType::Enter);
+    CHECK(f.m.mode == fpm::Model::Mode::Browse && f.m.folder == 1);
+
+    f.keys("/zzzz");
+    f.press(KeyType::Enter);
+    CHECK(f.m.mode == fpm::Model::Mode::Results && f.m.rows.empty());
+    f.press(KeyType::Escape);
+    CHECK(f.m.mode == fpm::Model::Mode::Browse && f.m.folder == 1);
+}
+
+TEST(model_search_scope_and_options) {
+    Fixture f;
+    f.m.openFolder(0);
+    f.keys("f");  // scope = current folder (CD1)
+    CHECK(f.m.scopeToFolder);
+    f.keys("/mp3");
+    f.press(KeyType::Enter);
+    CHECK(f.m.rows == (std::vector<uint32_t>{2, 3}));  // song2.mp3 on CD2 is out of scope
+    f.press(KeyType::Escape);
+    f.keys("f");
+    f.keys("i");  // matching folders list their content
+    f.keys("/music");
+    f.press(KeyType::Enter);
+    CHECK(f.m.rows == (std::vector<uint32_t>{1, 2, 3}));
+}
+
+TEST(model_prompt_editing) {
+    Fixture f;
+    f.keys("/ab");
+    f.m.handleKey(Key{KeyType::Char, 0x44F});  // Cyrillic ya
+    CHECK(f.m.input == "ab\xD1\x8F");
+    f.press(KeyType::Backspace);                // removes the whole code point
+    CHECK(f.m.input == "ab");
+    f.m.handleKey(Key{KeyType::Char, 21});     // Ctrl-U clears
+    CHECK(f.m.input.empty());
+    f.keys("zz");
+    f.press(KeyType::Escape);                   // cancel: no search, no mode change
+    CHECK(f.m.prompt == fpm::Model::Prompt::None && f.m.mode == fpm::Model::Mode::Browse);
+    f.keys("/q");                               // 'q' types text inside a prompt, it must not quit
+    CHECK(!f.m.quit && f.m.input == "q");
+    f.press(KeyType::Escape);
+    f.keys("q");
+    CHECK(f.m.quit);
+}
+
+TEST(model_goto_record) {
+    Fixture f;
+    f.keys("g3");
+    f.press(KeyType::Enter);  // record 3 = Song.MP3 inside Music
+    CHECK(f.m.folder == 1 && f.m.selected() == 2);
+    f.keys("g99");
+    f.press(KeyType::Enter);
+    CHECK(f.m.status.find("No such record") == 0 && f.m.folder == 1);
+}
+
+TEST(model_add_source_saves_database) {
+    std::string root = freshDir("tui_src");
+    writeFile(root + "/one.txt", "1");
+    std::string dbFile = tempPath("tui_add2.fpm");
+    std::remove(dbFile.c_str());
+    Fixture f(dbFile);
+    size_t before = f.db.size();
+    f.keys("a");
+    CHECK(f.m.prompt == fpm::Model::Prompt::AddDir);
+    f.keys(root);
+    f.press(KeyType::Enter);
+    CHECK(f.m.prompt == fpm::Model::Prompt::AddLabel);
+    f.keys("Fresh");
+    f.press(KeyType::Enter);
+    CHECK(f.db.size() == before + 2);
+    CHECK(f.m.status.find("Added 2 records") == 0);
+    CHECK(f.m.folder == fpm::kNoEntry && f.db.name(f.m.selected()) == "Fresh");
+    fpm::Database back;
+    back.load(dbFile, fpm::Charset::Cp1252);
+    CHECK(back.size() == before + 2 && back.fullPath(static_cast<uint32_t>(before) + 1) == "Fresh/one.txt");
+
+    f.keys("a");
+    f.keys("/does/not/exist");
+    f.press(KeyType::Enter);
+    f.press(KeyType::Enter);
+    CHECK(f.m.status.find("Error:") == 0);
+}
+
+TEST(model_charset_cycle_changes_names) {
+    fpm::Database db;
+    db.load(writeFile(tempPath("cs.fpm"), buildDb({{"M\xFCller", 0, -1, false}})), fpm::Charset::Cp1252);
+    fpm::Model m;
+    m.db = &db;
+    m.openFolder(fpm::kNoEntry);
+    CHECK(db.name(0) == "M\xC3\xBCller");
+    m.handleKey(ch('c'));  // Auto -> cp1251
+    CHECK(db.charset() == fpm::Charset::Cp1251 && db.name(0) != "M\xC3\xBCller");
+    CHECK(m.status.find("1251") != std::string::npos);
+}
+
+TEST(render_frame_geometry) {
+    Fixture f;
+    for (auto [w, h] : {std::pair<int, int>{80, 24}, {40, 10}, {120, 8}, {20, 6}}) {
+        auto lines = fpm::renderFrame(f.m, w, h);
+        CHECK(static_cast<int>(lines.size()) == h);
+        for (const std::string& l : lines) CHECK(columns(plain(l)) == static_cast<size_t>(w));
+    }
+}
+
+TEST(render_frame_content) {
+    Fixture f;
+    auto lines = fpm::renderFrame(f.m, 80, 12);
+    CHECK(plain(lines[0]).find("FPM2") != std::string::npos);
+    CHECK(plain(lines[0]).find("7 records") != std::string::npos);
+    CHECK(plain(lines[1]).find("(all media)") != std::string::npos);
+    CHECK(plain(lines[2]).find("CD1/") != std::string::npos && plain(lines[2]).find("2 items") != std::string::npos);
+    CHECK(lines[2].find("\x1b[7m") != std::string::npos);  // cursor row is highlighted
+
+    f.keys("/mp3");
+    f.press(KeyType::Enter);
+    lines = fpm::renderFrame(f.m, 80, 12);
+    CHECK(plain(lines[1]).find("3 hits") != std::string::npos);
+    CHECK(plain(lines[2]).find("CD1/Music/Song.MP3") != std::string::npos);  // full path in results
+    CHECK(plain(lines[2]).find("100 B") != std::string::npos);
+    f.keys("p");  // names only
+    lines = fpm::renderFrame(f.m, 80, 12);
+    CHECK(plain(lines[2]).find("CD1/Music") == std::string::npos && plain(lines[2]).find("Song.MP3") != std::string::npos);
+
+    f.press(KeyType::Escape);
+    f.keys("?");
+    lines = fpm::renderFrame(f.m, 80, 20);
+    CHECK(plain(lines[2]).find("Navigation") != std::string::npos);
+    f.keys("x");  // any key closes help
+    CHECK(!f.m.helpVisible);
+}
+
+TEST(render_long_names_are_truncated_keeping_the_tail) {
+    fpm::Database db;
+    std::string longName(200, 'a');
+    db.load(writeFile(tempPath("long.fpm"), buildDb({{"M", 0, -1, false}, {longName + ".mp3", 1, 0, false}})), fpm::Charset::Cp1252);
+    fpm::Model m;
+    m.db = &db;
+    m.openFolder(fpm::kNoEntry);
+    m.query = "mp3";
+    m.mode = fpm::Model::Mode::Results;
+    m.rows = {1};
+    auto lines = fpm::renderFrame(m, 60, 10);
+    std::string row = plain(lines[2]);
+    CHECK(columns(row) == 60);
+    CHECK(row.find(".mp3") != std::string::npos && row.find("\xE2\x80\xA6") != std::string::npos);
+}
+
+TEST(render_empty_database_hints_at_adding) {
+    fpm::Database db;
+    db.create(tempPath("empty.fpm"), fpm::Charset::Utf8);
+    fpm::Model m;
+    m.db = &db;
+    m.openFolder(fpm::kNoEntry);
+    auto lines = fpm::renderFrame(m, 80, 10);
+    CHECK(plain(lines[2]).find("add a source") != std::string::npos);
+}
+
+TEST(human_size) {
+    CHECK(fpm::humanSize(0) == "0 B");
+    CHECK(fpm::humanSize(1023) == "1023 B");
+    CHECK(fpm::humanSize(1024) == "1.0 KB");
+    CHECK(fpm::humanSize(5ull * 1024 * 1024 * 1024) == "5.0 GB");
+}

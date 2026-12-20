@@ -1,0 +1,42 @@
+# @file_purpose Builds the fpm2 binary and the unit tests with plain make, without third-party dependencies.
+# FPM2 - cross-platform TUI/CLI for legacy FPM catalog databases. No third-party dependencies.
+#   make          build build/fpm2
+#   make test     build and run the unit tests
+#   make clean
+CXX      ?= c++
+BUILD    := build
+CXXFLAGS ?= -O2
+CXXFLAGS += -std=c++17 -Wall -Wextra -Isrc -pthread
+LDFLAGS  += -pthread
+
+UNAME := $(shell uname -s 2>/dev/null)
+ifneq (,$(findstring MINGW,$(UNAME))$(findstring MSYS,$(UNAME)))
+  EXE := .exe
+  LDFLAGS += -static
+endif
+
+LIB_SRC := src/charset.cpp src/fpm_db.cpp src/scan.cpp src/term.cpp src/tui.cpp
+LIB_OBJ := $(LIB_SRC:%.cpp=$(BUILD)/%.o)
+
+.PHONY: all test clean
+all: $(BUILD)/fpm2$(EXE)
+
+$(BUILD)/fpm2$(EXE): $(LIB_OBJ) $(BUILD)/src/main.o
+	$(CXX) -o $@ $^ $(LDFLAGS)
+
+TEST_OBJ := $(BUILD)/tests/main.o $(BUILD)/tests/test_core.o $(BUILD)/tests/test_tui.o
+
+$(BUILD)/fpm_tests$(EXE): $(LIB_OBJ) $(TEST_OBJ)
+	$(CXX) -o $@ $^ $(LDFLAGS)
+
+test: $(BUILD)/fpm_tests$(EXE)
+	$(BUILD)/fpm_tests$(EXE)
+
+$(BUILD)/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+clean:
+	rm -rf $(BUILD)
+
+-include $(shell find $(BUILD) -name '*.d' 2>/dev/null)

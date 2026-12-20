@@ -1,0 +1,65 @@
+// @file_purpose Declares the text UI model (state and key handling) and the frame renderer.
+#pragma once
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "fpm_db.h"
+#include "term.h"
+
+namespace fpm {
+
+struct Model {
+    enum class Mode { Browse, Results };
+    enum class Prompt { None, Search, Goto, AddDir, AddLabel };
+
+    Database* db = nullptr;
+    Mode mode = Mode::Browse;
+    uint32_t folder = kNoEntry;  // folder shown in Browse mode (kNoEntry = list of media)
+    std::vector<uint32_t> rows;  // entries shown in the list
+    size_t cursor = 0;
+    size_t top = 0;
+    int pageRows = 10;           // visible list rows, set by the renderer
+    bool showFullPath = true;    // in search results
+    bool scopeToFolder = false;  // search only below the current folder
+    bool includeChildren = false;
+    bool helpVisible = false;
+    bool quit = false;
+    std::string query;           // last search
+    std::string status;
+    double lastSearchMs = 0;
+    size_t lastHits = 0;
+
+    Prompt prompt = Prompt::None;
+    std::string input;
+    std::string pendingDir;      // directory typed in the AddDir prompt
+    std::string dbPath;          // where additions are saved
+    std::function<void()> refresh;  // redraws the screen during long operations
+
+    void openFolder(uint32_t f, uint32_t select = kNoEntry);
+    void runSearch(const std::string& pattern);
+    void leaveResults();
+    void scrollIntoView();
+    void goUp();
+    void activate();             // Enter
+    void gotoRecord(uint32_t nr);
+    void cycleCharset();
+    void move(long delta);
+    void handleKey(const Key& k);
+    void addSource(const std::string& dir, const std::string& label);
+    uint32_t selected() const { return cursor < rows.size() ? rows[cursor] : kNoEntry; }
+
+private:
+    void handlePromptKey(const Key& k);
+    void submitPrompt();
+};
+
+// Renders one frame as `height` lines (each at most `width` columns, ANSI styled).
+std::vector<std::string> renderFrame(Model& m, int width, int height);
+
+// Runs the interactive UI until the user quits.
+void runTui(Database& db, const std::string& dbPath);
+
+std::string humanSize(uint64_t bytes);
+
+}  // namespace fpm
