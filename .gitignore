@@ -1,3 +1,4 @@
 build/
 css/
 tests/data/dell_t20*.fpm
+/mint.fpm

@@ -102,3 +102,20 @@ So "under 10 ms" is true for selective searches (the index filter rules out most
 any name is compared) but not for broad ones: how long a search takes depends mostly on how many
 entries the index cannot exclude. Search while typing in the text UI stops after 100 ms and shows
 the hits found so far.
+
+### Adding sources (scanning)
+
+Measured with `fpm2 db.fpm add DIR` on the same machine (NVMe SSD). The scan uses two threads: one
+walks the directories and reads sizes, one builds the database; the time includes writing the
+file. Elapsed wall-clock time:
+
+| Scanned | Entries | Time | Database file | Peak memory |
+|---|---:|---:|---:|---:|
+| `/usr` (3 runs, warm cache) | 702,092 | 2.5 s | 45 MB | 210 MB |
+| `/` first run (partly cold cache) | 4,601,494 | 36 s | 308 MB | 1.3 GB |
+| `/` second run (warm cache) | 4,603,216 | 26 s | 308 MB | 1.3 GB |
+
+That is roughly 130,000 to 280,000 entries per second. `/` includes the virtual `/proc`, `/sys` and
+`/dev` trees; five directories could not be read (permissions). Before the two-thread pipeline the
+same `/usr` scan took 4.5 s. Scanning a slow disk or a network share is limited by that device,
+not by FPM2.
