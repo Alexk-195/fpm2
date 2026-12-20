@@ -10,8 +10,8 @@
 namespace fpm {
 
 struct Model {
-    enum class Mode { Browse, Results };
-    enum class Prompt { None, Search, Goto, AddDir, AddLabel };
+    enum class Mode { Browse, Results, Patterns };
+    enum class Prompt { None, Search, Goto, AddDir, AddLabel, EditPattern };
 
     Database* db = nullptr;
     Mode mode = Mode::Browse;
@@ -23,7 +23,9 @@ struct Model {
     bool showFullPath = true;    // in search results
     bool scopeToFolder = false;  // search only below the current folder
     bool includeChildren = false;
+    bool plainIsSubstring = false;  // like the original, "word" means the exact name; toggle with w
     bool helpVisible = false;
+    size_t charsetChoice = 0;    // position in the charset cycle (0 = auto-detect)
     bool quit = false;
     std::string query;           // last search
     std::string status;
@@ -32,6 +34,8 @@ struct Model {
 
     Prompt prompt = Prompt::None;
     std::string input;
+    size_t editIndex = 0;        // pattern being edited
+    std::vector<size_t> patternHits;  // records matching each pattern (Patterns mode)
     std::string pendingDir;      // directory typed in the AddDir prompt
     std::string dbPath;          // where additions are saved
     std::function<void()> refresh;  // redraws the screen during long operations
@@ -39,6 +43,8 @@ struct Model {
     void openFolder(uint32_t f, uint32_t select = kNoEntry);
     void runSearch(const std::string& pattern);
     void leaveResults();
+    void openPatterns();
+    void editPattern(const std::string& text);
     void scrollIntoView();
     void goUp();
     void activate();             // Enter

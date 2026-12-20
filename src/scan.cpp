@@ -77,10 +77,29 @@ ScanResult scanDirectory(Database& db, const std::string& dir, const ScanOptions
         label = utf8(leaf.filename());
         if (label.empty()) label = utf8(root.root_name()) + "/";
     }
-    Scanner sc{db, opt, {}};
-    uint32_t medium = sc.add(label, 0, kNoEntry);
-    sc.walk(root, medium);
-    return sc.res;
+
+    const uint32_t first = static_cast<uint32_t>(db.size());
+    auto run = [&](Charset cs) {
+        db.setWriteCharset(cs);
+        Scanner sc{db, opt, {}};
+        uint32_t medium = sc.add(label, 0, kNoEntry);
+        sc.walk(root, medium);
+        sc.res.storedAs = cs;
+        return sc.res;
+    };
+
+    Charset want = opt.charset && *opt.charset != Charset::Auto ? *opt.charset : db.preferredWriteCharset();
+    ScanResult res = run(want);
+    // Not asked for a specific code page: never silently lose characters. Redo the medium
+    // as UTF-8 (the scan is cheap compared to losing the names).
+    bool explicitCs = opt.charset && *opt.charset != Charset::Auto;
+    if (!explicitCs && res.lossy > 0 && want != Charset::Utf8 && !res.aborted) {
+        db.removeFrom(first);
+        res = run(Charset::Utf8);
+        res.fellBackToUtf8 = true;
+        res.lossy = 0;
+    }
+    return res;
 }
 
 }  // namespace fpm

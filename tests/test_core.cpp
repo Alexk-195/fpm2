@@ -4,6 +4,7 @@
 
 #include "charset.h"
 #include "check.h"
+#include "mapped_file.h"
 #include "fpm_db.h"
 #include "scan.h"
 #include "test_util.h"
@@ -97,7 +98,9 @@ TEST(search_semantics) {
     fpm::Database db;
     db.load(writeTemp(buildDb(kSample)), fpm::Charset::Cp1252);
     fpm::SearchOptions o;
-    o.pattern = "MP3";  // case-insensitive substring; deleted Old.MP3 is skipped
+    o.pattern = "MP3";  // like the original: a word without wildcards must be the whole name
+    CHECK(db.search(o).hits.empty());
+    o.plainIsSubstring = true;  // ... unless asked to match anywhere; deleted Old.MP3 is skipped
     CHECK(db.search(o).hits == (std::vector<uint32_t>{2, 6}));
     o.scope = 0;
     CHECK(db.search(o).hits == (std::vector<uint32_t>{2}));
@@ -110,8 +113,23 @@ TEST(search_semantics) {
     CHECK(db.search(o).hits == (std::vector<uint32_t>{4}));
     o = {};
     o.pattern = "mp3";
+    o.plainIsSubstring = true;
     o.maxResults = 1;
     CHECK(db.search(o).hits == (std::vector<uint32_t>{2}));
+    o = {};
+    o.pattern = "song*";  // a wildcard pattern is anchored: must START with "song" (not wrapped like a substring)
+    CHECK(db.search(o).hits == (std::vector<uint32_t>{2, 6}));
+    o.pattern = "ong*";
+    CHECK(db.search(o).hits.empty());
+    o.pattern = "*ong.mp3";  // anchored at the end only
+    CHECK(db.search(o).hits == (std::vector<uint32_t>{2}));
+    o = {};
+    o.pattern = "SONG.mp3";  // exact whole-name match, case-insensitive
+    CHECK(db.search(o).hits == (std::vector<uint32_t>{2}));
+    o.pattern = "readme.txt";
+    CHECK(db.search(o).hits == (std::vector<uint32_t>{4}));
+    o.pattern = "readme";
+    CHECK(db.search(o).hits.empty());
     o = {};
     o.pattern = "nothing";
     CHECK(db.search(o).hits.empty());
@@ -131,10 +149,12 @@ TEST(parallel_search_equals_single_thread) {
         for (bool kids : {false, true}) {
             fpm::SearchOptions o;
             o.pattern = pat;
+            o.plainIsSubstring = true;
             o.includeChildren = kids;
             o.threads = 1;
             fpm::SearchResult one = db.search(o);
             o.threads = 4;
+            o.minPerThread = 1000;  // force the parallel path on this small database
             fpm::SearchResult four = db.search(o);
             CHECK(four.threadsUsed > 1);
             CHECK(one.hits == four.hits);
@@ -143,6 +163,7 @@ TEST(parallel_search_equals_single_thread) {
     }
     fpm::SearchOptions o;
     o.pattern = "track";
+    o.plainIsSubstring = true;
     o.threads = 3;
     CHECK(db.search(o).hits.size() == 300 * 43);  // f = 0,7,...,294 -> 43 per dir
 }
@@ -172,7 +193,7 @@ TEST(write_read_round_trip) {
     }
     CHECK(back.fullPath(2) == "Disk/\xD0\xBC\xD1\x83\xD0\xB7\xD1\x8B\xD0\xBA\xD0\xB0/t\xC3\xBCne.mp3");
     fpm::SearchOptions o;
-    o.pattern = "T\xC3\x9CNE";  // case-insensitive across non-ASCII
+    o.pattern = "T\xC3\x9CNE.MP3";  // case-insensitive across non-ASCII
     CHECK(back.search(o).hits == (std::vector<uint32_t>{2}));
     CHECK(!std::filesystem::exists(tempPath("rt.fpm.tmp")));  // temp file was renamed away
 }
@@ -289,11 +310,14 @@ TEST(scan_into_legacy_codepage_reports_lossy_names) {
     writeFile(root + "/\xD1\x84\xD0\xB0\xD0\xB9\xD0\xBB.txt", "x");  // Cyrillic name
     fpm::Database db;
     db.create(tempPath("lossy.fpm"), fpm::Charset::Cp1252);
-    fpm::ScanResult r = fpm::scanDirectory(db, root, {});
-    CHECK(r.lossy == 4);
+    fpm::ScanOptions forced;
+    forced.charset = fpm::Charset::Cp1252;  // explicit request: no fallback, misfits become '?'
+    fpm::ScanResult r = fpm::scanDirectory(db, root, forced);
+    CHECK(r.lossy == 4 && !r.fellBackToUtf8 && r.storedAs == fpm::Charset::Cp1252);
     fpm::Database ru;
     ru.create(tempPath("lossy2.fpm"), fpm::Charset::Cp1251);
-    CHECK(fpm::scanDirectory(ru, root, {}).lossy == 0);
+    forced.charset = fpm::Charset::Cp1251;
+    CHECK(fpm::scanDirectory(ru, root, forced).lossy == 0);
     ru.save(tempPath("lossy2.fpm"));
     fpm::Database back;
     back.load(tempPath("lossy2.fpm"), fpm::Charset::Cp1251);
@@ -319,4 +343,246 @@ TEST(malformed_files_are_rejected) {
     for (size_t cut = 0; cut < good.size(); cut += 7) {
         try { db.load(writeTemp(good.substr(0, cut))); } catch (const std::runtime_error&) {}
     }
+}
+
+TEST(mapped_file) {
+    std::string p = writeFile(tempPath("mm.bin"), "hello world");
+    fpm::MappedFile f;
+    f.open(p);
+    CHECK(f.size() == 11 && std::string(f.data(), f.size()) == "hello world");
+    CHECK(f.mapped());
+    fpm::MappedFile g = std::move(f);  // the view moves, it is not copied
+    CHECK(g.size() == 11 && f.size() == 0 && std::string(g.data(), 5) == "hello");
+    g.open(writeFile(tempPath("mm_empty.bin"), ""));  // empty files cannot be mapped: fallback
+    CHECK(g.size() == 0 && !g.mapped());
+    bool threw = false;
+    try { g.open("/nonexistent/file"); } catch (const std::runtime_error&) { threw = true; }
+    CHECK(threw);
+    threw = false;
+    try { g.open(tempDir()); } catch (const std::runtime_error&) { threw = true; }
+    CHECK(threw);  // a directory is not a file
+}
+
+TEST(database_is_memory_mapped_and_survives_file_replacement) {
+    std::string p = writeFile(tempPath("mapdb.fpm"), buildDb(kSample));
+    fpm::Database db;
+    db.load(p, fpm::Charset::Cp1252);
+    CHECK(db.memoryMapped());
+    // Replace the file on disk while the old one is mapped (what save() does): reads keep working.
+    db.addEntry("CD3", 0, fpm::kNoEntry);
+    db.save(p);
+    fpm::Database re;
+    re.load(p, fpm::Charset::Cp1252);
+    CHECK(re.size() == 8 && re.fullPath(2) == "CD1/Music/Song.MP3" && re.name(7) == "CD3");
+    db.setCharset(fpm::Charset::Cp1252);  // re-decoding reads the (old) mapping and the tail
+    CHECK(db.name(2) == "Song.MP3" && db.name(7) == "CD3");
+    db.addEntry("x.bin", 1, 7);
+    db.save(p);  // a second save from the same, still-mapped Database
+    re.load(p, fpm::Charset::Cp1252);
+    CHECK(re.size() == 9 && re.fullPath(8) == "CD3/x.bin");
+}
+
+TEST(loader_rejects_structurally_broken_files) {
+    fpm::Database db;
+    auto rejects = [&](const std::vector<Rec>& recs, const char* what) {
+        bool threw = false;
+        std::string msg;
+        try { db.load(writeTemp(buildDb(recs)), fpm::Charset::Cp1252); } catch (const std::runtime_error& e) { threw = true; msg = e.what(); }
+        CHECK(threw);
+        CHECK(msg.find(what) != std::string::npos);
+    };
+    // parent stored after its child (PID > ID)
+    rejects({{"A", 0, 1, false}, {"B", 0, -1, false}}, "unknown parent");
+    // C claims A as parent although B (a new top-level entry) was stored in between: not depth-first
+    rejects({{"A", 0, -1, false}, {"B", 0, -1, false}, {"C", 0, 0, false}}, "depth-first");
+    // sibling after a sub-subtree is fine ...
+    db.load(writeTemp(buildDb({{"A", 0, -1, false}, {"B", 0, 0, false}, {"C", 0, 1, false}, {"D", 0, 0, false}})), fpm::Charset::Cp1252);
+    CHECK(db.subtreeEnd(0) == 4 && db.subtreeEnd(1) == 3 && db.depth(3) == 1);
+    // ... but going back into a closed branch is not
+    rejects({{"A", 0, -1, false}, {"B", 0, 0, false}, {"C", 0, 0, false}, {"D", 0, 1, false}}, "depth-first");
+}
+
+TEST(failed_load_keeps_the_previous_database) {
+    fpm::Database db;
+    db.load(writeTemp(buildDb(kSample)), fpm::Charset::Cp1252);
+    bool threw = false;
+    try { db.load(writeTemp(std::string(100, 'x'))); } catch (const std::runtime_error&) { threw = true; }
+    CHECK(threw);
+    CHECK(db.size() == 7 && db.fullPath(2) == "CD1/Music/Song.MP3");
+}
+
+TEST(charset_is_detected_per_medium_and_per_name) {
+    std::vector<Rec> recs = {
+        {"Russian", 0, -1, false},
+        {"\xCF\xF0\xE8\xE2\xE5\xF2.mp3", 1, 0, false},        // cp1251 "Privet"
+        {"\xEC\xE8\xF0 \xE4\xF0\xF3\xE7\xFC\xFF.txt", 1, 0, false},
+        {"Einf\xFChrung.doc", 1, 0, false},                        // Western name inside a Cyrillic medium
+        {"German", 0, -1, false},
+        {"M\xFCller.txt", 1, 4, false},
+        {"K\xE4se.txt", 1, 4, false},
+        {"Gr\xFC\xDF" "e.txt", 1, 4, false},
+    };
+    fpm::Database db;
+    db.load(writeTemp(buildDb(recs)));  // Auto
+    CHECK(db.charsetOfMedium(0) == fpm::Charset::Cp1251);
+    CHECK(db.charsetOfMedium(4) == fpm::Charset::Cp1252);
+    CHECK(db.name(1) == "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82.mp3");  // Cyrillic
+    CHECK(db.name(3) == "Einf\xC3\xBChrung.doc");  // u-umlaut, not the Cyrillic soft sign
+    CHECK(db.name(5) == "M\xC3\xBCller.txt");
+    CHECK(db.charsetSummary().find("1251") != std::string::npos && db.charsetSummary().find("1252") != std::string::npos);
+    fpm::SearchOptions o;
+    o.pattern = "einf\xC3\xBChrung.doc";
+    CHECK(db.search(o).hits == (std::vector<uint32_t>{3}));
+
+    db.setCharset(fpm::Charset::Cp1252);  // forcing overrides detection everywhere
+    CHECK(db.charsetSummary().find("Windows-1252") == 0 && db.charsetOfMedium(0) == fpm::Charset::Cp1252);
+    db.setCharset(fpm::Charset::Auto);
+    CHECK(db.charsetOfMedium(0) == fpm::Charset::Cp1251);
+}
+
+TEST(ascii_only_media_do_not_make_the_charset_mixed) {
+    fpm::Database db;
+    db.load(writeTemp(buildDb({{"A", 0, -1, false}, {"a.txt", 1, 0, false}, {"B", 0, -1, false},
+                              {"\xCF\xF0\xE8\xE2\xE5\xF2", 1, 2, false}})));
+    CHECK(db.charsetSummary() == "Windows-1251 (Cyrillic)");
+    CHECK(db.charsetOfMedium(0) == fpm::Charset::Cp1251);  // follows the dominant code page
+}
+
+TEST(remove_from_drops_only_media_added_this_session) {
+    fpm::Database db;
+    db.load(writeTemp(buildDb(kSample)), fpm::Charset::Cp1252);
+    uint32_t m = db.addEntry("New", 0, fpm::kNoEntry);
+    db.addEntry("n.txt", 3, m);
+    db.removeFrom(m);
+    CHECK(db.size() == 7 && db.liveCount() == 6);
+    uint32_t m2 = db.addEntry("Again", 0, fpm::kNoEntry);  // reuses the freed stream space
+    db.addEntry("a.txt", 4, m2);
+    db.save(tempPath("rm.fpm"));
+    fpm::Database back;
+    back.load(tempPath("rm.fpm"), fpm::Charset::Cp1252);
+    CHECK(back.size() == 9 && back.fullPath(8) == "Again/a.txt" && back.fullPath(2) == "CD1/Music/Song.MP3");
+    bool threw = false;
+    try { db.removeFrom(5); } catch (const std::runtime_error&) { threw = true; }  // CD2 came from the file
+    CHECK(threw);
+    threw = false;
+    try { db.removeFrom(8); } catch (const std::runtime_error&) { threw = true; }  // not top-level
+    CHECK(threw);
+}
+
+TEST(scan_falls_back_to_utf8_when_legacy_code_page_loses_names) {
+    std::string root = freshDir("fallback");
+    writeFile(root + "/\xD1\x84\xD0\xB0\xD0\xB9\xD0\xBB.txt", "x");  // Cyrillic name
+    fpm::Database db;
+    db.load(writeTemp(buildDb(kSample)), fpm::Charset::Cp1252);  // a legacy Western database
+    CHECK(db.preferredWriteCharset() == fpm::Charset::Cp1252);
+    fpm::ScanResult r = fpm::scanDirectory(db, root, {});
+    CHECK(r.fellBackToUtf8 && r.lossy == 0 && r.storedAs == fpm::Charset::Utf8);
+    CHECK(db.size() == 9 && db.name(8) == "\xD1\x84\xD0\xB0\xD0\xB9\xD0\xBB.txt");
+    db.save(tempPath("fb.fpm"));
+    fpm::Database back;
+    back.load(tempPath("fb.fpm"));  // Auto: old media stay Western, the new one is UTF-8
+    CHECK(back.name(8) == "\xD1\x84\xD0\xB0\xD0\xB9\xD0\xBB.txt");
+    CHECK(back.charsetOfMedium(7) == fpm::Charset::Utf8);
+
+    // names that fit stay in the legacy code page, so the original program can read them
+    std::string root2 = freshDir("fits");
+    writeFile(root2 + "/M\xC3\xBCller.txt", "x");
+    fpm::Database db2;
+    db2.load(writeTemp(buildDb(kSample)), fpm::Charset::Cp1252);
+    r = fpm::scanDirectory(db2, root2, {});
+    CHECK(!r.fellBackToUtf8 && r.storedAs == fpm::Charset::Cp1252);
+    CHECK(db2.name(8) == "M\xC3\xBCller.txt");
+
+    // a new database starts as UTF-8
+    fpm::Database fresh;
+    fresh.create(tempPath("fresh.fpm"), fpm::Charset::Utf8);
+    CHECK(fpm::scanDirectory(fresh, root, {}).storedAs == fpm::Charset::Utf8);
+}
+
+TEST(patterns_display_change_and_reindex) {
+    fpm::Database db;
+    db.create(tempPath("pat.fpm"), fpm::Charset::Cp1252);
+    uint32_t m = db.addEntry("Disc", 0, fpm::kNoEntry);
+    db.addEntry("Song.MP3", 1, m);
+    db.addEntry("holiday.jpg", 2, m);
+    db.addEntry("M\xC3\xBCller.txt", 3, m);
+    CHECK(db.pattern(0) == "*A*" && db.pattern(54) == "*MP3*" && db.pattern(63) == "*");
+    CHECK(db.pattern(28) == "*\xC3\x9C*");  // raw 0xDC is shown as U-umlaut
+    CHECK(db.patternHits(54) == 1);            // only Song.MP3
+    CHECK(db.patternHits(63) == 4);            // "*" matches every record
+    CHECK(db.patternHits(51) == 4);
+
+    db.setPattern(51, "*.jpg");                // lower case input is stored upper-cased
+    CHECK(db.pattern(51) == "*.JPG");
+    CHECK(db.patternHits(51) == 1);            // index bits were rebuilt: only holiday.jpg
+    db.setPattern(52, "*\xC3\xBC*");            // non-ASCII goes through the database code page
+    CHECK(db.pattern(52) == "*\xC3\x9C*" && db.patternHits(52) == 1);
+
+    bool threw = false;
+    try { db.setPattern(63, "x*"); } catch (const std::runtime_error&) { threw = true; }
+    CHECK(threw);  // 63 is fixed: records without any bit would look deleted
+    threw = false;
+    try { db.setPattern(64, "x"); } catch (const std::runtime_error&) { threw = true; }
+    CHECK(threw);
+    threw = false;
+    try { db.setPattern(3, ""); } catch (const std::runtime_error&) { threw = true; }
+    CHECK(threw);
+    CHECK(db.pattern(3) == "*D*");  // failed changes leave the pattern alone
+
+    db.save(tempPath("pat.fpm"));
+    fpm::Database back;
+    back.load(tempPath("pat.fpm"), fpm::Charset::Cp1252);
+    CHECK(back.pattern(51) == "*.JPG" && back.patternHits(51) == 1 && back.patternHits(63) == 4);
+    for (uint32_t i = 0; i < back.size(); ++i)
+        CHECK(back.pattern1(i) == db.pattern1(i) && back.pattern2(i) == db.pattern2(i));
+}
+
+TEST(reindex_keeps_deleted_records_deleted) {
+    fpm::Database db;
+    db.load(writeTemp(buildDb(kSample)), fpm::Charset::Cp1252);
+    CHECK(db.deleted(3));
+    db.setPattern(0, "*O*");
+    CHECK(db.deleted(3) && db.liveCount() == 6);
+    db.save(tempPath("pd.fpm"));
+    fpm::Database back;
+    back.load(tempPath("pd.fpm"), fpm::Charset::Cp1252);
+    CHECK(back.deleted(3) && back.liveCount() == 6);
+    CHECK(back.patternHits(0) == 2);  // live names containing O: Song.MP3, song2.mp3 (deleted Old.MP3 not counted)
+}
+
+TEST(index_prefilter_skips_records_but_never_changes_results) {
+    // Real index bits (generated from the default patterns) must prune candidates and still
+    // give exactly the results of a plain scan.
+    fpm::Database db;
+    db.create(tempPath("pf.fpm"), fpm::Charset::Cp1252);
+    uint32_t m = db.addEntry("Disc", 0, fpm::kNoEntry);
+    const char* names[] = {"fpm.cpp", "FPM.CPP.bak", "notes.txt", "main.c", "xfpm.cpp", "readme.md", "a.exe", "M\xC3\xBCller.doc", "fpm"};
+    for (const char* n : names) db.addEntry(n, 1, m);
+    struct Q { const char* pat; std::vector<uint32_t> hits; } queries[] = {
+        {"fpm.cpp", {1, 2, 5}},   // substring: fpm.cpp, FPM.CPP.bak, xfpm.cpp
+        {"*.cpp", {1, 5}},        // suffix pattern
+        {"fpm*", {1, 2, 9}},      // anchored at the start
+        {"*.exe", {7}},
+        {"readme*", {6}},
+        {"a?e", {}},              // '?' queries must not be mis-pruned
+        {"*.e?e", {7}},
+        {"m\xC3\xBCller", {8}},    // accented letters are matched, never pruned on
+        {"zzz", {}},
+    };
+    for (const Q& q : queries) {
+        fpm::SearchOptions o;
+        o.pattern = q.pat;
+        o.plainIsSubstring = true;
+        fpm::SearchResult r = db.search(o);
+        std::vector<uint32_t> want;
+        for (uint32_t h : q.hits) want.push_back(h + 0);
+        CHECK(r.hits == want);
+        CHECK(r.prehits >= r.hits.size() && r.prehits <= db.size());
+    }
+    fpm::SearchOptions o;
+    o.pattern = "fpm.cpp";
+    o.plainIsSubstring = true;
+    CHECK(db.search(o).prehits < db.size() - 1);
+    o.plainIsSubstring = false;  // exact: only the file literally named fpm.cpp (case-insensitive)
+    CHECK(db.search(o).hits == (std::vector<uint32_t>{1}));  // the prefilter really skipped records (no 'f','p','m' => out)
 }

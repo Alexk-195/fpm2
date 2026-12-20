@@ -7,51 +7,67 @@
 #include <vector>
 
 #include "charset.h"
+#include "mapped_file.h"
 
 namespace fpm {
 
 constexpr uint32_t kNoEntry = 0xFFFFFFFFu;
 
 struct SearchOptions {
-    std::string pattern;        // '*' = any run, '?' = exactly one character; no wildcard => substring
+    // '*' = any run, '?' = exactly one character. Like the original program, the pattern must
+    // match the whole name: "readme" finds only files named exactly readme, "*readme*" finds
+    // names containing it. The match is case-insensitive.
+    std::string pattern;
+    bool plainIsSubstring = false;  // convenience: a pattern without wildcards is treated as *pattern*
     uint32_t scope = kNoEntry;  // restrict to the subtree below this entry (kNoEntry = everything)
     bool includeChildren = false;  // when a directory matches, also list everything below it
     size_t maxResults = 0;      // 0 = unlimited
     unsigned threads = 0;       // 0 = one per hardware thread; 1 = single-threaded
+    size_t minPerThread = 262144;  // entries per thread below which another thread is not worth starting
 };
 
 struct SearchResult {
     std::vector<uint32_t> hits;  // entry indices in catalog order
     double millis = 0;
     unsigned threadsUsed = 1;
+    size_t prehits = 0;  // records that passed the index prefilter and were compared by name
 };
 
 // Wildcard match used by the search; both strings must already be case-folded UTF-8.
 bool wildcardMatch(std::string_view pattern, std::string_view text);
 
+// The file does not record which 8-bit code page its names use, and one file can mix
+// media scanned on different machines. So the character set is tracked per medium
+// (top-level entry) and auto-detected for each one separately.
 class Database {
 public:
-    // Throws std::runtime_error with a readable message on malformed input.
+    // Throws std::runtime_error with a readable message on malformed input: unknown
+    // parent ids, records that are not stored depth-first, and out-of-range offsets are
+    // all rejected. The file is memory-mapped, not copied.
     void load(const std::string& path, Charset cs = Charset::Auto);
-    void setCharset(Charset cs);  // re-decodes all names
-    // Starts an empty in-memory database. `cs` is the code page names are stored in
-    // (Charset::Utf8 keeps full Unicode but the original Windows program cannot show it).
+    // `cs` is the code page new media are stored in (Charset::Utf8 keeps full Unicode but
+    // the original Windows program cannot show it).
     void create(const std::string& path, Charset cs);
     // Writes the database in format v4 (atomically: temp file + rename).
-    void save(const std::string& path) const;
+    void save(const std::string& path);
 
-    // --- appending (new records go to the end, so subtrees stay contiguous) ---
-    // parent == kNoEntry adds a top-level medium; otherwise `parent` must be the last
-    // top-level subtree's most recent open chain (i.e. what a depth-first scan produces).
-    // Returns the new entry index. `lossy` counts characters the code page could not store.
-    uint32_t addEntry(std::string_view utf8Name, uint32_t size, uint32_t parent, size_t* lossy = nullptr);
+    // Charset::Auto = detect per medium; anything else forces that code page everywhere.
+    void setCharset(Charset cs);
+    Charset requestedCharset() const { return requested_; }
+    Charset charset() const;                        // code page of the largest medium
+    Charset charsetOfMedium(uint32_t topLevel) const;  // `topLevel` must be a top-level entry
+    std::string charsetSummary() const;             // e.g. "Windows-1251 (Cyrillic) + Windows-1252 (Western)"
+    // Code page new media should use to stay readable by the original program: the
+    // dominant legacy code page of this database, or UTF-8 for new/UTF-8 databases.
+    Charset preferredWriteCharset() const;
+    void setWriteCharset(Charset cs) { writeCharset_ = cs == Charset::Auto ? Charset::Utf8 : cs; }
 
     bool loaded() const { return !path_.empty(); }
     const std::string& path() const { return path_; }
     uint8_t formatVersion() const { return version_; }
-    Charset charset() const { return effective_; }
     size_t size() const { return nodes_.size(); }  // entries incl. deleted
     size_t liveCount() const { return live_; }
+    bool memoryMapped() const { return map_.mapped(); }
 
     const std::string& name(uint32_t i) const { return nodes_[i].name; }
     uint32_t parent(uint32_t i) const { return nodes_[i].parent; }
@@ -65,8 +81,8 @@ public:
     // Display number as shown by the original program (1-based record number).
     uint32_t number(uint32_t i) const { return i + 1; }
     // Index acceleration bits of the original program (true polarity).
-    uint32_t pattern1(uint32_t i) const { return nodes_[i].pattern1; }
-    uint32_t pattern2(uint32_t i) const { return nodes_[i].pattern2; }
+    uint32_t pattern1(uint32_t i) const { return static_cast<uint32_t>(bits_[i]); }
+    uint32_t pattern2(uint32_t i) const { return static_cast<uint32_t>(bits_[i] >> 32); }
 
     std::string fullPath(uint32_t i, char sep = '/') const;
     // Live direct children of `parent` (kNoEntry = top-level media entries).
@@ -76,13 +92,32 @@ public:
 
     SearchResult search(const SearchOptions& opt) const;
 
+    // --- index patterns -------------------------------------------------------------
+    // The header holds 64 wildcard patterns; every record carries one bit per pattern saying
+    // whether its upper-cased name matches. The original program used the bits to skip
+    // records quickly, so they must be consistent with the patterns when the file is saved.
+    static constexpr size_t kPatternCount = 64;
+    std::string pattern(size_t i) const;       // as UTF-8, for display and editing
+    size_t patternHits(size_t i) const;        // live records whose bit for pattern i is set
+    // Replaces pattern i (0..62; 63 must stay "*": a record with no bits set counts as deleted)
+    // and recomputes all index bits. Throws std::runtime_error on a bad number or empty pattern.
+    void setPattern(size_t i, std::string_view utf8Pattern);
+    void reindex();                            // recomputes the index bits of all live records
+
+    // --- appending (new records go to the end, so subtrees stay contiguous) ---
+    // parent == kNoEntry starts a new medium stored in the write charset; otherwise `parent`
+    // must belong to the last medium (what a depth-first scan produces). Returns the new
+    // entry index. `lossy` counts characters the code page could not store.
+    uint32_t addEntry(std::string_view utf8Name, uint32_t size, uint32_t parent, size_t* lossy = nullptr);
+    // Drops everything from top-level entry `firstIdx` on. Only possible for media added
+    // since load()/create(), because the loaded file itself is immutable.
+    void removeFrom(uint32_t firstIdx);
+
 private:
     struct Node {
         std::string name;    // decoded UTF-8
         std::string folded;  // case-folded name for matching
-        uint32_t rawOff = 0;     // offset of the raw name bytes in stream_
-        uint32_t pattern1 = 0;   // index acceleration bits (true polarity)
-        uint32_t pattern2 = 0;
+        uint32_t rawOff = 0;     // logical stream offset of the raw name bytes
         uint32_t rawLen = 0;
         uint32_t size = 0;
         uint32_t parent = kNoEntry;
@@ -91,16 +126,36 @@ private:
         uint32_t childCount = 0;
         bool deleted = false;
     };
+    struct Medium {
+        uint32_t first = 0;      // index of the top-level entry; the medium ends at the next one
+        Charset cs = Charset::Cp1252;
+        bool determined = false; // false: all names ASCII, so the code page is irrelevant
+    };
+
+    // The string stream is the first `mappedLen_` bytes of the mapped file followed by `tail_`
+    // (records appended in this session). Offsets are positions in that logical stream.
+    size_t streamSize() const { return mappedLen_ + tail_.size(); }
+    const char* streamPtr(size_t off) const {
+        return off < mappedLen_ ? map_.data() + off : tail_.data() + (off - mappedLen_);
+    }
+    uint32_t recordId(const Node& nd) const { return nd.rawOff - 8 - nd.rawLen - 1; }
     void decodeNames();
     void generatePatterns(std::string_view upperRawName, uint32_t& p1, uint32_t& p2) const;
+    void materialize();  // copies the mapped part into tail_ so the file can be replaced (Windows)
 
     std::string path_;
-    std::vector<char> stream_;  // string records; bytes 0..3 reserved for the stream length
+    MappedFile map_;
+    size_t mappedLen_ = 0;
+    std::vector<char> tail_;
     std::array<std::string, 64> patterns_;
     std::vector<Node> nodes_;
+    // Index bits of all records (pattern1 | pattern2 << 32) in a flat array, like the original
+    // index table: the search prefilter streams through it without touching the nodes.
+    std::vector<uint64_t> bits_;
+    std::vector<Medium> mediums_;
     uint8_t version_ = 0;
     Charset requested_ = Charset::Auto;
-    Charset effective_ = Charset::Cp1252;
+    Charset writeCharset_ = Charset::Utf8;
     size_t live_ = 0;
 };
 

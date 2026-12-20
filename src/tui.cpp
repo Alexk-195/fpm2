@@ -93,6 +93,7 @@ void Model::runSearch(const std::string& pattern) {
     SearchOptions o;
     o.pattern = pattern;
     o.includeChildren = includeChildren;
+    o.plainIsSubstring = plainIsSubstring;
     if (scopeToFolder && folder != kNoEntry) o.scope = folder;
     SearchResult r = db->search(o);
     query = pattern;
@@ -109,14 +110,45 @@ void Model::leaveResults() {
     if (mode == Mode::Results) openFolder(folder);
 }
 
+void Model::openPatterns() {
+    mode = Mode::Patterns;
+    rows.clear();
+    patternHits.clear();
+    for (uint32_t i = 0; i < Database::kPatternCount; ++i) {
+        rows.push_back(i);
+        patternHits.push_back(db->patternHits(i));
+    }
+    cursor = top = 0;
+    scrollIntoView();
+}
+
+void Model::editPattern(const std::string& text) {
+    try {
+        db->setPattern(editIndex, text);
+        db->save(dbPath);
+        for (size_t i = 0; i < patternHits.size(); ++i) patternHits[i] = db->patternHits(i);
+        status = "Pattern " + std::to_string(editIndex) + " changed, index rebuilt, saved";
+    } catch (const std::exception& e) {
+        status = std::string("Error: ") + e.what();
+    }
+}
+
 void Model::goUp() {
-    if (mode == Mode::Results) leaveResults();
+    if (mode == Mode::Patterns) openFolder(folder);
+    else if (mode == Mode::Results) leaveResults();
     else if (folder != kNoEntry) openFolder(db->parent(folder), folder);
 }
 
 void Model::activate() {
     uint32_t sel = selected();
     if (sel == kNoEntry) return;
+    if (mode == Mode::Patterns) {
+        editIndex = sel;
+        if (sel == Database::kPatternCount - 1) { status = "Pattern 63 must stay '*'"; return; }
+        prompt = Prompt::EditPattern;
+        input = db->pattern(sel);
+        return;
+    }
     if (db->isDir(sel)) openFolder(sel);
     else if (mode == Mode::Results) openFolder(db->parent(sel), sel);
 }
@@ -130,12 +162,11 @@ void Model::gotoRecord(uint32_t nr) {
 }
 
 void Model::cycleCharset() {
-    // Cycle by what the user requested last, not by what auto-detection picked.
-    static size_t idx = 0;
-    idx = (idx + 1) % (sizeof kCharsetCycle / sizeof *kCharsetCycle);
-    db->setCharset(kCharsetCycle[idx]);
-    status = std::string("Charset: ") + charsetName(kCharsetCycle[idx]);
-    if (kCharsetCycle[idx] == Charset::Auto) status += std::string(" -> ") + charsetName(db->charset());
+    charsetChoice = (charsetChoice + 1) % (sizeof kCharsetCycle / sizeof *kCharsetCycle);
+    const Charset cs = kCharsetCycle[charsetChoice];
+    db->setCharset(cs);
+    status = std::string("Charset: ") + charsetName(cs);
+    if (cs == Charset::Auto) status += " -> " + db->charsetSummary();
 }
 
 void Model::move(long delta) {
@@ -162,8 +193,8 @@ void Model::addSource(const std::string& dir, const std::string& label) {
         uint32_t medium = static_cast<uint32_t>(before);
         openFolder(kNoEntry, medium);
         status = "Added " + std::to_string(r.added) + " records, saved to " + dbPath;
+        if (r.fellBackToUtf8) status += "  (stored as UTF-8: names did not fit the old code page)";
         if (r.unreadable) status += "  (" + std::to_string(r.unreadable) + " unreadable dirs)";
-        if (r.lossy) status += "  (" + std::to_string(r.lossy) + " chars replaced by '?', try UTF-8 storage)";
     } catch (const std::exception& e) {
         status = std::string("Error: ") + e.what();
     }
@@ -185,6 +216,7 @@ void Model::submitPrompt() {
             prompt = Prompt::AddLabel;
             break;
         case Prompt::AddLabel: addSource(pendingDir, text); break;
+        case Prompt::EditPattern: editPattern(text); break;
         case Prompt::None: break;
     }
 }
@@ -207,6 +239,7 @@ void Model::handleKey(const Key& k) {
     if (prompt != Prompt::None) { handlePromptKey(k); return; }
     if (helpVisible) { helpVisible = false; return; }
     status.clear();
+    if (mode == Mode::Patterns && k.type == KeyType::Escape) { goUp(); return; }
     switch (k.type) {
         case KeyType::Up: move(-1); break;
         case KeyType::Down: move(1); break;
@@ -222,12 +255,19 @@ void Model::handleKey(const Key& k) {
         case KeyType::Char:
             switch (k.cp) {
                 case 'q': case 'Q': case 3: quit = true; break;
+                case 'e': if (mode == Mode::Patterns) activate(); break;
+                case 'P': if (mode != Mode::Patterns) openPatterns(); break;
+                default: break;
+            }
+            if (mode == Mode::Patterns) break;  // the keys below only make sense for the entry list
+            switch (k.cp) {
                 case '/': prompt = Prompt::Search; input.clear(); break;
                 case 'g': prompt = Prompt::Goto; input.clear(); break;
                 case 'a': prompt = Prompt::AddDir; input.clear(); break;
                 case 'c': cycleCharset(); break;
                 case 'f': scopeToFolder = !scopeToFolder; status = scopeToFolder ? "Search scope: current folder" : "Search scope: whole database"; break;
                 case 'i': includeChildren = !includeChildren; status = includeChildren ? "Matching folders list their contents" : "Only matching entries are listed"; break;
+                case 'w': plainIsSubstring = !plainIsSubstring; status = plainIsSubstring ? "A word without * or ? now matches anywhere in the name" : "A word without * or ? must match the whole name (like the original program)"; break;
                 case 'p': showFullPath = !showFullPath; break;
                 case 'j': move(1); break;
                 case 'k': move(-1); break;
@@ -254,7 +294,9 @@ std::vector<std::string> helpLines() {
         "    Up/Down  PgUp/PgDn  Home/End   move        Enter/Right  open folder",
         "    Left/Backspace  parent folder              Esc  leave search results",
         "  Search",
-        "    /   search (* any run, ? one char; no wildcard = substring, case-insensitive)",
+        "    /   search, case-insensitive: * any run, ? one char, the WHOLE name must match",
+        "        (like the original: use *mp3* to find names containing mp3)",
+        "    w   toggle: a word without * or ? matches anywhere (as if written *word*)",
         "    f   toggle: search only below the current folder",
         "    i   toggle: a matching folder also lists its contents",
         "    p   toggle: full path / name only in results",
@@ -262,6 +304,7 @@ std::vector<std::string> helpLines() {
         "  Database",
         "    a   add a source: scan a directory into this database (saved immediately)",
         "    c   cycle character set of stored names (Auto, 1251, 1252, Latin-1, UTF-8)",
+        "    P   show / edit the 64 index patterns (changing one rebuilds the index and saves)",
         "  q   quit        ?   this help (any key closes it)",
     };
 }
@@ -279,16 +322,18 @@ std::vector<std::string> renderFrame(Model& m, int width, int height) {
     std::vector<std::string> out;
     std::string file = std::filesystem::path(db.path()).filename().string();
     std::string head = " FPM2 | " + file + " | v" + std::to_string(db.formatVersion()) + " | " +
-                       std::to_string(db.liveCount()) + " records | " + charsetName(db.charset());
+                       std::to_string(db.liveCount()) + " records | " + db.charsetSummary();
     out.push_back(std::string(kInverse) + fit(head, W) + kReset);
 
     std::string loc;
     if (m.mode == Model::Mode::Results) {
         char ms[32];
         std::snprintf(ms, sizeof ms, "%.1f", m.lastSearchMs);
-        loc = "Search \"" + m.query + "\": " + std::to_string(m.lastHits) + " hits in " + ms + " ms  [" +
+        loc = "Search \"" + m.query + "\": " + std::to_string(m.lastHits) + " hits in " + ms + " ms  [" + (m.plainIsSubstring ? "contains" : "whole name") + ", " +
               (m.scopeToFolder && m.folder != kNoEntry ? "below " + db.fullPath(m.folder) : std::string("whole database")) +
               "]  Esc = back";
+    } else if (m.mode == Model::Mode::Patterns) {
+        loc = "Index patterns (the original program's search index)  Enter/e = edit, Esc = back";
     } else {
         loc = "Location: " + (m.folder == kNoEntry ? std::string("(all media)") : db.fullPath(m.folder));
     }
@@ -307,6 +352,13 @@ std::vector<std::string> renderFrame(Model& m, int width, int height) {
                 continue;
             }
             uint32_t e = m.rows[idx];
+            if (m.mode == Model::Mode::Patterns) {
+                std::string line = " [" + padLeft(std::to_string(e), 2) + "]  " + fit(db.pattern(e), 28) + padLeft(std::to_string(m.patternHits[idx]) + " records", 16);
+                if (e == Database::kPatternCount - 1) line += "  (fixed)";
+                line = fit(line, W);
+                out.push_back(idx == m.cursor ? std::string(kInverse) + line + kReset : line);
+                continue;
+            }
             std::string num = padLeft(std::to_string(db.number(e)), 7);
             bool full = m.mode == Model::Mode::Results && m.showFullPath;
             std::string name = full ? db.fullPath(e) : db.name(e);
@@ -321,7 +373,10 @@ std::vector<std::string> renderFrame(Model& m, int width, int height) {
     }
 
     std::string detail;
-    if (uint32_t sel = m.selected(); sel != kNoEntry) {
+    if (m.mode == Model::Mode::Patterns) {
+        if (uint32_t sel = m.selected(); sel != kNoEntry)
+            detail = "Pattern " + std::to_string(sel) + " matches " + std::to_string(m.patternHits[m.cursor]) + " of " + std::to_string(db.liveCount()) + " records";
+    } else if (uint32_t sel = m.selected(); sel != kNoEntry) {
         detail = "[" + std::to_string(db.number(sel)) + "] " + db.fullPath(sel);
         if (db.isDir(sel)) detail += "  -  " + std::to_string(db.childCount(sel)) + " items, " + humanSize(db.subtreeBytes(sel));
         else detail += "  -  " + std::to_string(db.fileSize(sel)) + " bytes";
@@ -334,8 +389,11 @@ std::vector<std::string> renderFrame(Model& m, int width, int height) {
         case Model::Prompt::Goto: foot = "Go to record #: " + m.input + "_"; break;
         case Model::Prompt::AddDir: foot = "Add source - directory to scan: " + m.input + "_"; break;
         case Model::Prompt::AddLabel: foot = "Medium label (empty = folder name): " + m.input + "_"; break;
+        case Model::Prompt::EditPattern: foot = "Pattern " + std::to_string(m.editIndex) + " (* any run, ? one char): " + m.input + "_"; break;
         case Model::Prompt::None:
-            foot = m.status.empty() ? "/ search  Enter open  Bksp up  a add source  c charset  ? help  q quit" : m.status;
+            foot = !m.status.empty() ? m.status
+                 : m.mode == Model::Mode::Patterns ? std::string("Enter/e edit pattern  Esc back  q quit")
+                 : "/ search  Enter open  Bksp up  a add source  P patterns  c charset  ? help  q quit";
     }
     out.push_back(std::string(m.prompt != Model::Prompt::None ? kInverse : "") + fit(foot, W, m.prompt != Model::Prompt::None) + kReset);
     return out;

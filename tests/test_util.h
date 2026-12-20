@@ -49,7 +49,8 @@ inline std::string buildDb(const std::vector<Rec>& recs, uint8_t version = 4) {
     uint32_t n = static_cast<uint32_t>(recs.size());
     put32(out, 20); put32(out, 5); put32(out, 20 + n * 20); put32(out, 20 + (n + 1) * 20); put32(out, 20 + n * 20);
     for (size_t i = 0; i < recs.size(); ++i) {
-        uint32_t p1 = recs[i].deleted ? 0 : 1, p2 = recs[i].deleted ? 0 : 0x80000000u;
+        // All 64 header patterns are "*", so every live record matches all of them.
+        uint32_t p1 = recs[i].deleted ? 0 : 0xFFFFFFFFu, p2 = recs[i].deleted ? 0 : 0xFFFFFFFFu;
         if (version >= 4) { p1 = ~p1; p2 = ~p2; }
         put32(out, ids[i]);
         put32(out, recs[i].parent < 0 ? 0 : ids[recs[i].parent]);

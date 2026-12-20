@@ -15,7 +15,7 @@ ifneq (,$(findstring MINGW,$(UNAME))$(findstring MSYS,$(UNAME)))
   LDFLAGS += -static
 endif
 
-LIB_SRC := src/charset.cpp src/fpm_db.cpp src/scan.cpp src/term.cpp src/tui.cpp
+LIB_SRC := src/charset.cpp src/mapped_file.cpp src/fpm_db.cpp src/scan.cpp src/term.cpp src/tui.cpp
 LIB_OBJ := $(LIB_SRC:%.cpp=$(BUILD)/%.o)
 
 .PHONY: all test clean

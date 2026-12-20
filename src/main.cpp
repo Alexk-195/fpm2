@@ -31,16 +31,22 @@ void usage() {
         "  tui                    interactive text UI (default when run in a terminal)\n"
         "  info                   database summary and media list (default otherwise)\n"
         "  ls [N]                 list children of record N (default: top-level media)\n"
-        "  find PATTERN           search; * = any run, ? = one char, no wildcard = substring\n"
+        "  find PATTERN           search the whole name: * = any run, ? = one char (use *text* for\n"
+        "                         names containing text, as in the original program)\n"
         "  dump                   print every record with its full path\n"
         "  add DIR [--label L]    scan DIR into the database (created if missing) and save\n"
+        "  patterns               list the 64 index patterns and how many records match each\n"
+        "  pattern N TEXT         change pattern N (0-62), rebuild the index and save\n"
+        "  reindex                recompute all index bits from the patterns and save\n"
         "\n"
-        "find options:  --in N (only below record N)  --children (list contents of matching\n"
+        "find options:  --in N (only below record N)  --contains (a word without * or ? matches\n"
+        "               anywhere)  --children (list contents of matching\n"
         "               folders)  --count (print only the number of hits)  --threads T\n"
         "add options:   --label L (medium name, default: folder name)  --skip-hidden\n"
-        "global:        --charset auto|1251|1252|latin1|utf8   code page of stored names;\n"
-        "               for 'add' on a new database it selects how names are stored\n"
-        "               (default utf8; use 1251/1252 to stay readable by the old Windows program)\n"
+        "global:        --charset auto|1251|1252|latin1|utf8   code page of stored names.\n"
+        "               Reading: auto detects it per medium. 'add': default is UTF-8 for new\n"
+        "               databases and the database's own code page for existing ones (UTF-8 if\n"
+        "               names do not fit); give 1251/1252 explicitly to force it (misfits become ?)\n"
         "               --help");
 }
 
@@ -76,7 +82,7 @@ struct Args {
     fpm::Charset charset = fpm::Charset::Auto;
     bool charsetGiven = false;
     std::string label, in;
-    bool children = false, count = false, skipHidden = false;
+    bool children = false, count = false, skipHidden = false, contains = false;
     unsigned threads = 0;
 };
 
@@ -94,6 +100,7 @@ Args parseArgs(int argc, char** argv) {
         else if (s == "--in") a.in = value();
         else if (s == "--threads") a.threads = static_cast<unsigned>(std::atoi(value().c_str()));
         else if (s == "--children") a.children = true;
+        else if (s == "--contains") a.contains = true;
         else if (s == "--count") a.count = true;
         else if (s == "--skip-hidden") a.skipHidden = true;
         else if (s.size() > 1 && s[0] == '-' && s != "-") die("unknown option " + s);
@@ -116,6 +123,7 @@ int cmdAdd(fpm::Database& db, const std::string& dbPath, const Args& a) {
     fpm::ScanOptions so;
     so.label = a.label;
     so.skipHidden = a.skipHidden;
+    if (a.charsetGiven && a.charset != fpm::Charset::Auto) so.charset = a.charset;
     bool tty = fpm::Terminal::isInteractive();
     so.progress = [&](size_t n, const std::string& dir) {
         if (tty) std::fprintf(stderr, "\r\x1b[Kscanning: %zu records  %.60s", n, dir.c_str());
@@ -128,7 +136,8 @@ int cmdAdd(fpm::Database& db, const std::string& dbPath, const Args& a) {
     std::printf("added %zu records as medium [%zu] \"%s\" -> %s\n", r.added, before + 1,
                 db.name(static_cast<uint32_t>(before)).c_str(), dbPath.c_str());
     if (r.unreadable) std::fprintf(stderr, "warning: %zu directories could not be read\n", r.unreadable);
-    if (r.lossy) std::fprintf(stderr, "warning: %zu characters did not fit the database code page and became '?'\n", r.lossy);
+    if (r.fellBackToUtf8) std::fprintf(stderr, "note: names did not fit the database's code page, medium stored as UTF-8\n");
+    if (r.lossy) std::fprintf(stderr, "warning: %zu characters did not fit the requested code page and became '?'\n", r.lossy);
     return 0;
 }
 
@@ -154,8 +163,11 @@ int main(int argc, char** argv) {
             fpm::runTui(db, dbPath);
         } else if (cmd == "info") {
             std::printf("file:     %s\nversion:  %u\ncharset:  %s\nrecords:  %zu (%zu deleted)\n", dbPath.c_str(),
-                        db.formatVersion(), fpm::charsetName(db.charset()), db.liveCount(), db.size() - db.liveCount());
-            for (uint32_t m : db.children(fpm::kNoEntry)) printEntry(db, m);
+                        db.formatVersion(), db.charsetSummary().c_str(), db.liveCount(), db.size() - db.liveCount());
+            for (uint32_t m : db.children(fpm::kNoEntry)) {
+                printEntry(db, m);
+                if (db.requestedCharset() == fpm::Charset::Auto) std::printf("      names: %s\n", fpm::charsetName(db.charsetOfMedium(m)));
+            }
         } else if (cmd == "ls") {
             uint32_t parent = a.pos.size() > 2 ? parseRecord(a.pos[2], db) : fpm::kNoEntry;
             for (uint32_t c : db.children(parent)) printEntry(db, c);
@@ -164,14 +176,30 @@ int main(int argc, char** argv) {
             fpm::SearchOptions o;
             o.pattern = a.pos[2];
             o.includeChildren = a.children;
+            o.plainIsSubstring = a.contains;
             o.threads = a.threads;
             if (!a.in.empty()) o.scope = parseRecord(a.in, db);
             fpm::SearchResult r = db.search(o);
             if (a.count) std::printf("%zu\n", r.hits.size());
             else for (uint32_t h : r.hits) printEntry(db, h);
-            std::fprintf(stderr, "%zu hits in %.1f ms (%u threads)\n", r.hits.size(), r.millis, r.threadsUsed);
+            std::fprintf(stderr, "%zu hits in %.1f ms (%u threads, %zu prehits of %zu records)\n", r.hits.size(), r.millis, r.threadsUsed, r.prehits, db.size());
         } else if (cmd == "dump") {
             for (uint32_t i = 0; i < db.size(); ++i) if (!db.deleted(i)) printEntry(db, i);
+        } else if (cmd == "patterns") {
+            for (size_t i = 0; i < fpm::Database::kPatternCount; ++i)
+                std::printf("[%2zu] %-28s %zu records\n", i, db.pattern(i).c_str(), db.patternHits(i));
+        } else if (cmd == "pattern") {
+            if (a.pos.size() < 4) die("pattern needs a number and a pattern");
+            char* end = nullptr;
+            unsigned long nr = std::strtoul(a.pos[2].c_str(), &end, 10);
+            if (*end) die("bad pattern number: " + a.pos[2]);
+            db.setPattern(nr, a.pos[3]);
+            db.save(dbPath);
+            std::printf("pattern %lu = %s (%zu records match), index rebuilt, saved\n", nr, db.pattern(nr).c_str(), db.patternHits(nr));
+        } else if (cmd == "reindex") {
+            db.reindex();
+            db.save(dbPath);
+            std::printf("index rebuilt for %zu records, saved\n", db.liveCount());
         } else if (cmd == "add") {
             return cmdAdd(db, dbPath, a);
         } else {

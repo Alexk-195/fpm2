@@ -56,6 +56,7 @@ struct Fixture {
         m.dbPath = dbFile.empty() ? tempPath("tui_add.fpm") : dbFile;
         m.openFolder(fpm::kNoEntry);
         m.pageRows = 5;
+        m.plainIsSubstring = true;  // most tests type bare words
     }
     void keys(const std::string& s) { for (char c : s) m.handleKey(ch(c)); }
     void press(KeyType t) { m.handleKey(Key{t, 0}); }
@@ -310,4 +311,76 @@ TEST(human_size) {
     CHECK(fpm::humanSize(1023) == "1023 B");
     CHECK(fpm::humanSize(1024) == "1.0 KB");
     CHECK(fpm::humanSize(5ull * 1024 * 1024 * 1024) == "5.0 GB");
+}
+
+TEST(model_charset_cycle_is_per_model) {
+    // The cycle position lives in the model, not in a hidden global: a second model starts at Auto again.
+    fpm::Database db;
+    db.load(writeFile(tempPath("cs2.fpm"), buildDb({{"M", 0, -1, false}})), fpm::Charset::Cp1252);
+    fpm::Model a, b;
+    a.db = b.db = &db;
+    a.handleKey(ch('c'));
+    CHECK(a.status.find("1251") != std::string::npos);
+    a.handleKey(ch('c'));
+    CHECK(a.status.find("1252") != std::string::npos);
+    b.handleKey(ch('c'));
+    CHECK(b.status.find("1251") != std::string::npos);
+    for (int i = 0; i < 3; ++i) b.handleKey(ch('c'));  // 1252, Latin-1, UTF-8 ... then Auto again
+    b.handleKey(ch('c'));
+    CHECK(b.status.find("Auto") != std::string::npos && b.charsetChoice == 0);
+}
+
+TEST(model_patterns_view_edit_and_save) {
+    std::string dbFile = tempPath("tui_pat.fpm");
+    Fixture f(dbFile);
+    f.keys("P");
+    CHECK(f.m.mode == fpm::Model::Mode::Patterns && f.m.rows.size() == 64 && f.m.patternHits.size() == 64);
+    auto lines = fpm::renderFrame(f.m, 80, 12);
+    CHECK(plain(lines[1]).find("Index patterns") != std::string::npos);
+    CHECK(plain(lines[2]).find("[ 0]") != std::string::npos && plain(lines[2]).find("7 records") != std::string::npos);
+    f.keys("/");  // entry-list keys are inert here
+    CHECK(f.m.prompt == fpm::Model::Prompt::None);
+
+    for (int i = 0; i < 54; ++i) f.press(KeyType::Down);  // the fixture file has "*" everywhere
+    f.press(KeyType::Enter);
+    CHECK(f.m.prompt == fpm::Model::Prompt::EditPattern && f.m.input == "*" && f.m.editIndex == 54);
+    f.press(KeyType::Backspace);
+    f.keys("*song*");
+    f.press(KeyType::Enter);
+    CHECK(f.m.status.find("Pattern 54 changed") == 0);
+    CHECK(f.db.pattern(54) == "*SONG*" && f.m.patternHits[54] == 2);  // Song.MP3, song2.mp3
+    fpm::Database back;
+    back.load(dbFile, fpm::Charset::Cp1252);
+    CHECK(back.pattern(54) == "*SONG*");  // saved immediately
+
+    f.press(KeyType::End);                // pattern 63 is fixed
+    f.press(KeyType::Enter);
+    CHECK(f.m.prompt == fpm::Model::Prompt::None && f.m.status.find("63") != std::string::npos);
+
+    f.press(KeyType::Escape);
+    CHECK(f.m.mode == fpm::Model::Mode::Browse);
+}
+
+TEST(model_plain_words_match_whole_name_like_the_original) {
+    Fixture f;
+    f.m.plainIsSubstring = false;
+    f.keys("/mp3");
+    f.press(KeyType::Enter);
+    CHECK(f.m.rows.empty());            // no file is named exactly "mp3"
+    f.press(KeyType::Escape);
+    f.keys("/song.mp3");
+    f.press(KeyType::Enter);
+    CHECK(f.m.rows == (std::vector<uint32_t>{2}));
+    f.press(KeyType::Escape);
+    f.keys("/*mp3");                    // explicit wildcard: names ending in mp3
+    f.press(KeyType::Enter);
+    CHECK(f.m.rows == (std::vector<uint32_t>{2, 3, 6}));
+    f.press(KeyType::Escape);
+    f.keys("w");                        // toggle: bare words match anywhere
+    CHECK(f.m.plainIsSubstring && f.m.status.find("anywhere") != std::string::npos);
+    f.keys("/mp3");
+    f.press(KeyType::Enter);
+    CHECK(f.m.rows == (std::vector<uint32_t>{2, 3, 6}));
+    auto lines = fpm::renderFrame(f.m, 100, 12);
+    CHECK(plain(lines[1]).find("contains") != std::string::npos);
 }
