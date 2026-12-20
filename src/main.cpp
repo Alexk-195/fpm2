@@ -19,6 +19,10 @@
 #include <unistd.h>
 #endif
 
+#ifndef FPM2_REV
+#define FPM2_REV "unknown"
+#endif
+
 namespace {
 
 void usage() {
@@ -47,7 +51,7 @@ void usage() {
         "               Reading: auto detects it per medium. 'add': default is UTF-8 for new\n"
         "               databases and the database's own code page for existing ones (UTF-8 if\n"
         "               names do not fit); give 1251/1252 explicitly to force it (misfits become ?)\n"
-        "               --help");
+        "               --version  --help");
 }
 
 [[noreturn]] void die(const std::string& msg) {
@@ -95,6 +99,7 @@ Args parseArgs(int argc, char** argv) {
             return argv[++i];
         };
         if (s == "--help" || s == "-h") { usage(); std::exit(0); }
+        else if (s == "--version") { std::printf("fpm2 engine version %u, build %s\n", fpm::Database::kEngineVersion, FPM2_REV); std::exit(0); }
         else if (s == "--charset") { a.charset = parseCharset(value()); a.charsetGiven = true; }
         else if (s == "--label") a.label = value();
         else if (s == "--in") a.in = value();

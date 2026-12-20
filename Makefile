@@ -5,6 +5,7 @@
 #   make clean
 CXX      ?= c++
 BUILD    := build
+.DEFAULT_GOAL := all
 CXXFLAGS ?= -O2
 CXXFLAGS += -std=c++17 -Wall -Wextra -Isrc -pthread
 LDFLAGS  += -pthread
@@ -20,7 +21,16 @@ endif
 LIB_SRC := src/charset.cpp src/mapped_file.cpp src/fpm_db.cpp src/scan.cpp src/term.cpp src/tui.cpp
 LIB_OBJ := $(LIB_SRC:%.cpp=$(BUILD)/%.o)
 
-.PHONY: all test clean
+# Build identifier shown by `fpm2 --version`; the stamp file makes main.o rebuild when it changes.
+GIT_REV := $(shell git describe --always --dirty 2>/dev/null || echo unknown)
+$(BUILD)/rev.stamp: FORCE
+	@mkdir -p $(BUILD)
+	@echo '$(GIT_REV)' | cmp -s - $@ || echo '$(GIT_REV)' > $@
+$(BUILD)/src/main.o: $(BUILD)/rev.stamp
+$(BUILD)/src/main.o: CXXFLAGS += -DFPM2_REV='"$(GIT_REV)"'
+
+.PHONY: all test clean FORCE
+FORCE:
 all: $(BUILD)/fpm2$(EXE)
 
 $(BUILD)/fpm2$(EXE): $(LIB_OBJ) $(BUILD)/src/main.o

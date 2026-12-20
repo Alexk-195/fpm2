@@ -267,7 +267,8 @@ TEST(render_frame_geometry) {
 TEST(render_frame_content) {
     Fixture f;
     auto lines = fpm::renderFrame(f.m, 80, 12);
-    CHECK(plain(lines[0]).find("FPM2") != std::string::npos);
+    CHECK(plain(lines[0]).find("FPM2 engine v5") != std::string::npos);
+    CHECK(plain(lines[0]).find("file v4") != std::string::npos);  // the fixture file is written as v4
     CHECK(plain(lines[0]).find("7 records") != std::string::npos);
     CHECK(plain(lines[1]).find("(all media)") != std::string::npos);
     CHECK(plain(lines[2]).find("CD1/") != std::string::npos && plain(lines[2]).find("2 items") != std::string::npos);

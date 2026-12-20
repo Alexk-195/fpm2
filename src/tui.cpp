@@ -399,7 +399,7 @@ std::vector<std::string> renderFrame(Model& m, int width, int height) {
 
     std::vector<std::string> out;
     std::string file = std::filesystem::path(db.path()).filename().string();
-    std::string head = " FPM2 | " + file + " | v" + std::to_string(db.formatVersion()) + " | " +
+    std::string head = " FPM2 engine v" + std::to_string(Database::kEngineVersion) + " | " + file + " | file v" + std::to_string(db.formatVersion()) + " | " +
                        std::to_string(db.liveCount()) + " records | " + db.charsetSummary();
     out.push_back(std::string(kInverse) + fit(head, W) + kReset);
 
